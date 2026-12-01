@@ -519,6 +519,25 @@ async function requireMember(c: any, groupId: string, userId: string) {
     if (m.length === 0) throw new HttpError(403, "Not a member of this group");
 }
 
+/**
+ * The id that owns a group-less expense. Multi-payer rows share a parent_id and
+ * are stored per payer, so the creator may live on the first sibling rather
+ * than on the row being requested.
+ */
+function expenseOwnerId(expense: Row, first?: Row | null): string | null {
+    return (expense.created_by ?? first?.created_by ?? first?.paid_by_user_id ?? null) as string | null;
+}
+
+/**
+ * Presentation hint for the read endpoints: group expenses are editable by
+ * every member (those endpoints are already member-gated), while group-less
+ * expenses stay with their creator. This is **not** authorization — PATCH and
+ * DELETE resolve the owner again through [expenseOwnerId] before writing.
+ */
+function canEditExpense(expense: Row, userId: string, first?: Row | null): boolean {
+    return Boolean(expense.group_id) || expenseOwnerId(expense, first) === userId;
+}
+
 app.post("/groups", async (c) => {
     const body = await c.req.json<{ name?: string; currency?: string; memberUserIds?: string[] }>();
     const name = body.name?.trim();
@@ -1177,7 +1196,8 @@ app.get("/groups/:groupId/detail", async (c) => {
             parentId,
             title: first.title,
             paidByUserId: first.paid_by_user_id,
-            canDelete: (first.created_by ?? first.paid_by_user_id) === userId,
+            canEdit: canEditExpense(first, userId),
+            canDelete: canEditExpense(first, userId),
             payerCount: payers.size,
             splitType: first.split_type,
             amountMinor: logicalRows.reduce((acc, row) => acc + row.amount_minor, 0),
@@ -1251,7 +1271,8 @@ app.get("/groups/:groupId/expenses", async (c) => {
             parentId,
             title: first.title,
             paidByUserId: first.paid_by_user_id,
-            canDelete: (first.created_by ?? first.paid_by_user_id) === userId,
+            canEdit: canEditExpense(first, userId),
+            canDelete: canEditExpense(first, userId),
             payerCount: new Set(logicalRows.map((row) => row.paid_by_user_id)).size,
             splitType: first.split_type,
             amountMinor: logicalRows.reduce((acc, row) => acc + row.amount_minor, 0),
@@ -1438,6 +1459,7 @@ app.patch("/expenses/:expenseId", async (c) => {
     // them as a single-row logical expense instead of making them read-only.
     const hasParent = expense.parent_id != null;
     const parentId = expense.parent_id ?? expense.id;
+    // Members share the group ledger; there is no owner to check inside a group.
     if (expense.group_id) await requireMember(c, expense.group_id, userId);
     // all rows of a logical expense share an immutable parent_id
     const siblings = hasParent
@@ -1450,7 +1472,7 @@ app.patch("/expenses/:expenseId", async (c) => {
               parentId,
           )
         : [expense];
-    if ((expense.created_by ?? first?.created_by ?? first?.paid_by_user_id) !== userId) {
+    if (!expense.group_id && expenseOwnerId(expense, first) !== userId) {
         return jsonError(c, 403, "Only the person who added this expense can edit it");
     }
 
@@ -1588,6 +1610,7 @@ app.delete("/expenses/:expenseId", async (c) => {
     // Legacy rows created before parent_id existed are self-parented.
     const hasParent = expense.parent_id != null;
     const parentId = expense.parent_id ?? expense.id;
+    // Members share the group ledger; only group-less expenses are creator-only.
     if (expense.group_id) await requireMember(c, expense.group_id, userId);
     const [first] = hasParent
         ? await rows<Row>(
@@ -1596,7 +1619,7 @@ app.delete("/expenses/:expenseId", async (c) => {
               parentId,
           )
         : [expense];
-    if ((expense.created_by ?? first?.created_by ?? first?.paid_by_user_id) !== userId) {
+    if (!expense.group_id && expenseOwnerId(expense, first) !== userId) {
         return jsonError(c, 403, "Only the person who added this expense can delete it");
     }
     const siblings = hasParent
