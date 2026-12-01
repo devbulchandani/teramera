@@ -635,6 +635,85 @@ def run_settle_attribution_checks():
     check("settle attribution test groups cleaned up", True)
 
 
+def run_team_expense_checks():
+    """Any current member of a group may edit or delete its expenses (#42)."""
+    ids = ("team-owner", "team-member", "team-third")
+    d1(
+        "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) VALUES "
+        "('team-owner', NULL, 'team-owner@example.com', 'Tara', 0), "
+        "('team-member', NULL, 'team-member@example.com', 'Mihir', 0), "
+        "('team-third', NULL, 'team-third@example.com', 'Nisha', 0);"
+    )
+    owner, member, third = (token(uid) for uid in ids)
+    gid = call("POST", "/groups", {"name": "Team ledger"}, tok=owner)["id"]
+    for uid in ids[1:]:
+        call("POST", f"/groups/{gid}/members", {"userId": uid}, tok=owner)
+    created = call("POST", "/expenses", {
+        "groupId": gid, "title": "Team dinner", "amountMinor": 30000,
+        "splitType": "EQUAL", "participantIds": list(ids), "paidByUserId": ids[0],
+    }, tok=owner)
+
+    exp = call("GET", f"/groups/{gid}/detail", tok=member)["expenses"][0]
+    check(
+        "every member can edit and delete a shared expense",
+        exp.get("canEdit") is True and exp.get("canDelete") is True,
+        exp,
+    )
+
+    # A member who did not create it corrects the amount.
+    call("PATCH", f"/expenses/{created['id']}", {"amountMinor": 36000}, tok=member)
+    detail = call("GET", f"/groups/{gid}/detail", tok=owner)
+    check("member can change the amount", detail["expenses"][0]["amountMinor"] == 36000, detail["expenses"])
+    nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
+    check("a member's amount change rebalances the group", nets == {ids[0]: 24000, ids[1]: -12000, ids[2]: -12000}, nets)
+
+    # ... and takes someone out of the split.
+    call(
+        "PATCH",
+        f"/expenses/{created['id']}",
+        {"participantIds": [ids[0], ids[2]], "splitType": "EQUAL"},
+        tok=member,
+    )
+    detail = call("GET", f"/groups/{gid}/detail", tok=owner)
+    nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
+    check("member can remove someone from an expense", nets == {ids[0]: 18000, ids[2]: -18000}, nets)
+
+    # The removed participant is still a group member and keeps edit rights.
+    call("PATCH", f"/expenses/{created['id']}", {"title": "Team dinner (fixed)"}, tok=third)
+    check(
+        "removed participant still edits as a group member",
+        call("GET", f"/groups/{gid}/detail", tok=third)["expenses"][0]["title"] == "Team dinner (fixed)",
+        call("GET", f"/groups/{gid}/detail", tok=third)["expenses"][0],
+    )
+
+    # Outsiders are still refused.
+    call("PATCH", f"/expenses/{created['id']}", {"title": "Hijacked"}, tok=A, expect=403)
+    call("DELETE", f"/expenses/{created['id']}", tok=A, expect=403)
+    check("outsiders cannot edit or delete a group expense", True)
+
+    # Any member can delete it, and the balances go back to zero.
+    call("DELETE", f"/expenses/{created['id']}", tok=member)
+    detail = call("GET", f"/groups/{gid}/detail", tok=owner)
+    check(
+        "member can delete the expense",
+        detail["expenses"] == [] and all(b["netMinor"] == 0 for b in detail["balances"]),
+        detail,
+    )
+
+    # Group-less expenses stay creator-only: they have no team to inherit rights.
+    personal = call("POST", "/expenses", {
+        "groupId": None, "title": "Personal loan", "amountMinor": 10000,
+        "splitType": "EQUAL", "participantIds": [ids[0], ids[1]], "paidByUserId": ids[0],
+    }, tok=owner)
+    call("PATCH", f"/expenses/{personal['id']}", {"amountMinor": 20000}, tok=member, expect=403)
+    call("DELETE", f"/expenses/{personal['id']}", tok=member, expect=403)
+    check("group-less expenses stay creator-only", True)
+
+    call("DELETE", f"/expenses/{personal['id']}", tok=owner)
+    call("DELETE", f"/groups/{gid}", tok=owner)
+    check("team expense test cleaned up", True)
+
+
 def run_checks():
     run_refresh_checks()
     # ---- group + multi-payer expense ----
@@ -673,9 +752,17 @@ def run_checks():
     check("member spend is broken down", member_paid == {"user-a": 6000, "user-b": 4000}, member_paid)
     check("creator can delete own expense", exp.get("canDelete") is True, exp)
     detail_b = call("GET", f"/groups/{gid}/detail", tok=B)
-    check("other member sees delete disabled", detail_b["expenses"][0].get("canDelete") is False, detail_b["expenses"][0])
-    forbidden = call("DELETE", f"/expenses/{created['id']}", tok=B, expect=403)
-    check("delete 403 includes a reason", "Only the person" in (forbidden.get("message") or ""), forbidden)
+    check(
+        "every member can edit and delete a shared expense",
+        detail_b["expenses"][0].get("canEdit") is True and detail_b["expenses"][0].get("canDelete") is True,
+        detail_b["expenses"][0],
+    )
+    call("PATCH", f"/expenses/{created['id']}", {"title": "Dinner (by Bob)"}, tok=B)
+    check(
+        "a non-creator member can rename the expense",
+        call("GET", f"/groups/{gid}/detail", tok=B)["expenses"][0]["title"] == "Dinner (by Bob)",
+        call("GET", f"/groups/{gid}/detail", tok=B)["expenses"][0],
+    )
     me = call("GET", "/me")
     check("me reports total spent", me.get("totalSpentMinor") == 6000, me)
     check("me reports expense count", me.get("expenseCount") == 1, me)
@@ -1203,6 +1290,7 @@ def run_checks():
     check("group summary paginates past the param cap", len(all_groups) >= 100, len(all_groups))
 
     run_settle_attribution_checks()
+    run_team_expense_checks()
 
 
 def main():

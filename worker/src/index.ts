@@ -519,6 +519,17 @@ async function requireMember(c: any, groupId: string, userId: string) {
     if (m.length === 0) throw new HttpError(403, "Not a member of this group");
 }
 
+/**
+ * A group's ledger is shared, so every current member may edit or delete any
+ * expense in it — the group check is `requireMember`, not ownership. Expenses
+ * outside a group stay with the person who added them: there is no team to
+ * inherit those rights from.
+ */
+function canEditExpense(expense: Row, userId: string): boolean {
+    return Boolean(expense.group_id) ||
+        (expense.created_by ?? expense.paid_by_user_id) === userId;
+}
+
 app.post("/groups", async (c) => {
     const body = await c.req.json<{ name?: string; currency?: string; memberUserIds?: string[] }>();
     const name = body.name?.trim();
@@ -1177,7 +1188,8 @@ app.get("/groups/:groupId/detail", async (c) => {
             parentId,
             title: first.title,
             paidByUserId: first.paid_by_user_id,
-            canDelete: (first.created_by ?? first.paid_by_user_id) === userId,
+            canEdit: canEditExpense(first, userId),
+            canDelete: canEditExpense(first, userId),
             payerCount: payers.size,
             splitType: first.split_type,
             amountMinor: logicalRows.reduce((acc, row) => acc + row.amount_minor, 0),
@@ -1251,7 +1263,8 @@ app.get("/groups/:groupId/expenses", async (c) => {
             parentId,
             title: first.title,
             paidByUserId: first.paid_by_user_id,
-            canDelete: (first.created_by ?? first.paid_by_user_id) === userId,
+            canEdit: canEditExpense(first, userId),
+            canDelete: canEditExpense(first, userId),
             payerCount: new Set(logicalRows.map((row) => row.paid_by_user_id)).size,
             splitType: first.split_type,
             amountMinor: logicalRows.reduce((acc, row) => acc + row.amount_minor, 0),
@@ -1438,6 +1451,7 @@ app.patch("/expenses/:expenseId", async (c) => {
     // them as a single-row logical expense instead of making them read-only.
     const hasParent = expense.parent_id != null;
     const parentId = expense.parent_id ?? expense.id;
+    // Members share the group ledger; there is no owner to check inside a group.
     if (expense.group_id) await requireMember(c, expense.group_id, userId);
     // all rows of a logical expense share an immutable parent_id
     const siblings = hasParent
@@ -1450,8 +1464,11 @@ app.patch("/expenses/:expenseId", async (c) => {
               parentId,
           )
         : [expense];
-    if ((expense.created_by ?? first?.created_by ?? first?.paid_by_user_id) !== userId) {
-        return jsonError(c, 403, "Only the person who added this expense can edit it");
+    if (!expense.group_id) {
+        const ownerId = expense.created_by ?? first?.created_by ?? first?.paid_by_user_id;
+        if (ownerId !== userId) {
+            return jsonError(c, 403, "Only the person who added this expense can edit it");
+        }
     }
 
     const body = await c.req.json<{
@@ -1588,6 +1605,7 @@ app.delete("/expenses/:expenseId", async (c) => {
     // Legacy rows created before parent_id existed are self-parented.
     const hasParent = expense.parent_id != null;
     const parentId = expense.parent_id ?? expense.id;
+    // Members share the group ledger; only group-less expenses are creator-only.
     if (expense.group_id) await requireMember(c, expense.group_id, userId);
     const [first] = hasParent
         ? await rows<Row>(
@@ -1596,8 +1614,11 @@ app.delete("/expenses/:expenseId", async (c) => {
               parentId,
           )
         : [expense];
-    if ((expense.created_by ?? first?.created_by ?? first?.paid_by_user_id) !== userId) {
-        return jsonError(c, 403, "Only the person who added this expense can delete it");
+    if (!expense.group_id) {
+        const ownerId = expense.created_by ?? first?.created_by ?? first?.paid_by_user_id;
+        if (ownerId !== userId) {
+            return jsonError(c, 403, "Only the person who added this expense can delete it");
+        }
     }
     const siblings = hasParent
         ? await rows<Row>(c, "SELECT id FROM expenses WHERE parent_id = ?", parentId)
