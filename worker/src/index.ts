@@ -520,14 +520,22 @@ async function requireMember(c: any, groupId: string, userId: string) {
 }
 
 /**
- * A group's ledger is shared, so every current member may edit or delete any
- * expense in it — the group check is `requireMember`, not ownership. Expenses
- * outside a group stay with the person who added them: there is no team to
- * inherit those rights from.
+ * The id that owns a group-less expense. Multi-payer rows share a parent_id and
+ * are stored per payer, so the creator may live on the first sibling rather
+ * than on the row being requested.
  */
-function canEditExpense(expense: Row, userId: string): boolean {
-    return Boolean(expense.group_id) ||
-        (expense.created_by ?? expense.paid_by_user_id) === userId;
+function expenseOwnerId(expense: Row, first?: Row | null): string | null {
+    return (expense.created_by ?? first?.created_by ?? first?.paid_by_user_id ?? null) as string | null;
+}
+
+/**
+ * Presentation hint for the read endpoints: group expenses are editable by
+ * every member (those endpoints are already member-gated), while group-less
+ * expenses stay with their creator. This is **not** authorization — PATCH and
+ * DELETE resolve the owner again through [expenseOwnerId] before writing.
+ */
+function canEditExpense(expense: Row, userId: string, first?: Row | null): boolean {
+    return Boolean(expense.group_id) || expenseOwnerId(expense, first) === userId;
 }
 
 app.post("/groups", async (c) => {
@@ -1464,11 +1472,8 @@ app.patch("/expenses/:expenseId", async (c) => {
               parentId,
           )
         : [expense];
-    if (!expense.group_id) {
-        const ownerId = expense.created_by ?? first?.created_by ?? first?.paid_by_user_id;
-        if (ownerId !== userId) {
-            return jsonError(c, 403, "Only the person who added this expense can edit it");
-        }
+    if (!expense.group_id && expenseOwnerId(expense, first) !== userId) {
+        return jsonError(c, 403, "Only the person who added this expense can edit it");
     }
 
     const body = await c.req.json<{
@@ -1614,11 +1619,8 @@ app.delete("/expenses/:expenseId", async (c) => {
               parentId,
           )
         : [expense];
-    if (!expense.group_id) {
-        const ownerId = expense.created_by ?? first?.created_by ?? first?.paid_by_user_id;
-        if (ownerId !== userId) {
-            return jsonError(c, 403, "Only the person who added this expense can delete it");
-        }
+    if (!expense.group_id && expenseOwnerId(expense, first) !== userId) {
+        return jsonError(c, 403, "Only the person who added this expense can delete it");
     }
     const siblings = hasParent
         ? await rows<Row>(c, "SELECT id FROM expenses WHERE parent_id = ?", parentId)
