@@ -825,11 +825,27 @@ def run_checks():
     nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
     check("nets are balanced", nets == {"user-a": 1000, "user-b": -1000}, detail["balances"])
     check("one simplified transfer", len(detail["simplifiedDebts"]) == 1, detail["simplifiedDebts"])
+    check(
+        "the caller comes first in the member list",
+        detail["members"][0]["isSelf"] is True,
+        detail["members"],
+    )
+    check(
+        "members are ordered by name after the caller",
+        [m["name"] for m in detail["members"]] == ["Alice", "Bob"],
+        [m["name"] for m in detail["members"]],
+    )
 
     member_paid = {m["id"]: m.get("paidMinor") for m in detail["members"]}
     check("member spend is broken down", member_paid == {"user-a": 6000, "user-b": 4000}, member_paid)
     check("creator can delete own expense", exp.get("canDelete") is True, exp)
     detail_b = call("GET", f"/groups/{gid}/detail", tok=B)
+    check(
+        "each member sees themselves first",
+        detail_b["members"][0]["isSelf"] is True
+        and [m["name"] for m in detail_b["members"]] == ["Bob", "Alice"],
+        [m["name"] for m in detail_b["members"]],
+    )
     check(
         "every member can edit and delete a shared expense",
         detail_b["expenses"][0].get("canEdit") is True and detail_b["expenses"][0].get("canDelete") is True,

@@ -294,6 +294,7 @@ internal fun MemberChip(
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
+            .widthIn(max = 260.dp)
             .clip(CircleShape)
             .background(
                 if (selected) MaterialTheme.colorScheme.primaryContainer
