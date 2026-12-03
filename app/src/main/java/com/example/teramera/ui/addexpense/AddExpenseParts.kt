@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.teramera.data.repository.SplitType
 import com.example.teramera.ui.components.BackspaceIcon
+import com.example.teramera.ui.components.PersonChipMaxWidth
 import com.example.teramera.ui.home.Avatar
 import com.example.teramera.ui.home.formatInr
 
@@ -294,6 +295,7 @@ internal fun MemberChip(
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
+            .widthIn(max = PersonChipMaxWidth)
             .clip(CircleShape)
             .background(
                 if (selected) MaterialTheme.colorScheme.primaryContainer

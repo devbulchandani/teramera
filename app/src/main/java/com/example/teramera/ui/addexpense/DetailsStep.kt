@@ -211,7 +211,6 @@ private fun PaidByBlock(state: AddExpenseUiState, viewModel: AddExpenseViewModel
 
 // ---------- who is included ----------
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun ParticipantBlock(state: AddExpenseUiState, viewModel: AddExpenseViewModel) {
     val members = state.serverPeople

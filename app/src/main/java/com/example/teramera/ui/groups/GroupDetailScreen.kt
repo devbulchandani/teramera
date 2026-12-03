@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -17,10 +18,14 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,21 +47,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.teramera.core.time.TimeFormat
 import com.example.teramera.data.local.PaymentMethod
 import com.example.teramera.data.repository.initials
-import com.example.teramera.core.time.TimeFormat
 import com.example.teramera.ui.components.ArrowBackIcon
 import com.example.teramera.ui.components.Baanto
 import com.example.teramera.ui.components.BaantoState
+import com.example.teramera.ui.components.GroupMascot
 import com.example.teramera.ui.components.HeaderIconButton
 import com.example.teramera.ui.components.InkHeader
-import com.example.teramera.ui.components.GroupMascot
 import com.example.teramera.ui.components.MoreIcon
+import com.example.teramera.ui.components.PersonChipMaxWidth
 import com.example.teramera.ui.components.PlusIcon
 import com.example.teramera.ui.components.ShareIcon
 import com.example.teramera.ui.home.Avatar
@@ -1053,7 +1062,10 @@ private fun EditExpenseDialog(
         shape = MaterialTheme.shapes.large,
         title = { Text(if (confirmDelete) "Delete expense?" else "Edit expense") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 if (confirmDelete) {
                     Text(
                         "“${line?.title}” will be removed and everyone's balances updated.",
@@ -1083,23 +1095,24 @@ private fun EditExpenseDialog(
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (canEditPeople) {
+                    if (canEditPeople && members.isNotEmpty()) {
                         Text(
                             "Who's included",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            members.chunked(3).forEach { rowMembers ->
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    rowMembers.forEach { member ->
-                                        EditMemberChip(
-                                            label = if (member.isSelf) "You" else member.name,
-                                            selected = member.id in state.participants,
-                                            onClick = { onToggleParticipant(member.id) },
-                                        )
-                                    }
-                                }
+                        // Wrapping chips, not fixed rows of three: a narrow dialog
+                        // or a long name must never squeeze a member out of view.
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            members.forEach { member ->
+                                EditMemberChip(
+                                    label = if (member.isSelf) "You" else member.name,
+                                    selected = member.id in state.participants,
+                                    onClick = { onToggleParticipant(member.id) },
+                                )
                             }
                         }
                         if (peopleChanged) {
@@ -1152,16 +1165,31 @@ private fun EditMemberChip(label: String, selected: Boolean, onClick: () -> Unit
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
+            .widthIn(max = PersonChipMaxWidth)
             .clip(CircleShape)
             .background(
                 if (selected) MaterialTheme.colorScheme.primaryContainer
                 else MaterialTheme.colorScheme.surfaceVariant,
             )
-            .clickable(onClick = onClick)
+            // A toggle, not a bare click: TalkBack announces the name and the
+            // included/excluded state as one node.
+            .semantics(mergeDescendants = true) {}
+            .toggleable(
+                value = selected,
+                role = Role.Checkbox,
+                onValueChange = { onClick() },
+            )
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, style = MaterialTheme.typography.labelMedium)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            // Two lines keeps similarly-prefixed names distinguishable at large
+            // font scales; the chip grows rather than hiding who it is.
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

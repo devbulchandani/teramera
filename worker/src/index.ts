@@ -1141,12 +1141,18 @@ app.get("/groups/:groupId/detail", async (c) => {
     await requireMember(c, groupId, userId);
 
     // batched: members+users in one join, all shares in one IN query
+    // Deterministic order for every client: the caller first (so "You" leads the
+    // member chips), then everyone by name. Without an ORDER BY this followed the
+    // memberships index, which put people in arbitrary-looking positions.
     const memberRows = await rows<Row>(
         c,
         `SELECT u.id, u.name, u.upi_id FROM memberships m
          JOIN users u ON u.id = m.user_id
-         WHERE m.group_id = ?`,
-        groupId,
+         WHERE m.group_id = ?
+         -- NOCASE folds ASCII; other scripts sort by code point, which is fine
+         -- for a deterministic order. The caller always lands first.
+         ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, COALESCE(u.name, '') COLLATE NOCASE, u.id`,
+        groupId, userId,
     );
     const paidRows = await rows<Row>(
         c,
