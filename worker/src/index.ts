@@ -1149,6 +1149,8 @@ app.get("/groups/:groupId/detail", async (c) => {
         `SELECT u.id, u.name, u.upi_id FROM memberships m
          JOIN users u ON u.id = m.user_id
          WHERE m.group_id = ?
+         -- NOCASE folds ASCII; other scripts sort by code point, which is fine
+         -- for a deterministic order. The caller always lands first.
          ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END, COALESCE(u.name, '') COLLATE NOCASE, u.id`,
         groupId, userId,
     );

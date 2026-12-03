@@ -48,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +65,7 @@ import com.example.teramera.ui.components.GroupMascot
 import com.example.teramera.ui.components.HeaderIconButton
 import com.example.teramera.ui.components.InkHeader
 import com.example.teramera.ui.components.MoreIcon
+import com.example.teramera.ui.components.PersonChipMaxWidth
 import com.example.teramera.ui.components.PlusIcon
 import com.example.teramera.ui.components.ShareIcon
 import com.example.teramera.ui.home.Avatar
@@ -1026,7 +1028,6 @@ private fun DeleteGroupDialog(
     )
 }
 
-@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun EditExpenseDialog(
     state: GroupDetailViewModel.ExpenseEditState,
@@ -1094,7 +1095,7 @@ private fun EditExpenseDialog(
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (canEditPeople) {
+                    if (canEditPeople && members.isNotEmpty()) {
                         Text(
                             "Who's included",
                             style = MaterialTheme.typography.labelMedium,
@@ -1164,13 +1165,15 @@ private fun EditMemberChip(label: String, selected: Boolean, onClick: () -> Unit
     Box(
         modifier = Modifier
             .heightIn(min = 48.dp)
-            .widthIn(max = 220.dp)
+            .widthIn(max = PersonChipMaxWidth)
             .clip(CircleShape)
             .background(
                 if (selected) MaterialTheme.colorScheme.primaryContainer
                 else MaterialTheme.colorScheme.surfaceVariant,
             )
-            // A toggle, not a bare click: TalkBack must announce included/excluded.
+            // A toggle, not a bare click: TalkBack announces the name and the
+            // included/excluded state as one node.
+            .semantics(mergeDescendants = true) {}
             .toggleable(
                 value = selected,
                 role = Role.Checkbox,
@@ -1182,7 +1185,9 @@ private fun EditMemberChip(label: String, selected: Boolean, onClick: () -> Unit
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium,
-            maxLines = 1,
+            // Two lines keeps similarly-prefixed names distinguishable at large
+            // font scales; the chip grows rather than hiding who it is.
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
     }

@@ -661,6 +661,14 @@ def run_team_expense_checks():
         "splitType": "EQUAL", "participantIds": list(ids), "paidByUserId": ids[0],
     }, tok=owner)
 
+    members_seen = detail(owner)["members"]
+    check(
+        "team members are caller-first and then by name",
+        members_seen[0]["isSelf"] is True
+        and [m["name"] for m in members_seen] == ["Tara", "Mihir", "Nisha"],
+        [m["name"] for m in members_seen],
+    )
+
     exp = detail(member)["expenses"][0]
     check(
         "every member can edit and delete a shared expense",
