@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -50,7 +51,6 @@ data class AddDraft(
     val rawValues: Map<String, Long> = emptyMap(),
     // server mode: selected payers (userId → amount); empty = the current user paid all
     val payers: Map<String, Long> = emptyMap(),
-    val payerMode: Boolean = false,
     val includedServer: Set<String> = emptySet(),
 ) {
     val amountMinor: Long get() = parseAmountMinor(amountText)
@@ -86,10 +86,6 @@ data class AddExpenseUiState(
     val selfId: String
         get() = selfServerId ?: self?.id ?: AddExpenseViewModel.SELF
 
-    /** Selected payers; empty means "you paid it all". */
-    val payerIds: Set<String>
-        get() = draft.payers.keys.ifEmpty { setOf(selfId) }
-
     /** Everyone available for the active server-mode split. */
     val serverPeople: List<MemberDto>
         get() = if (draft.groupId != null) {
@@ -119,15 +115,20 @@ class AddExpenseViewModel @Inject constructor(
     private val syncRepository: SyncRepository,
     private val tokenStore: TokenStore,
     private val ledgerApi: LedgerApi,
-) : ViewModel() {
+) : ViewModel(), ExpenseFormController {
 
     private val serverMembers = MutableStateFlow<List<MemberDto>>(emptyList())
 
     private val SELF_ID = "u_dev"
+    /** Which editor was opened; create mode keeps the caller's fixed group. */
+    private val editorMode = MutableStateFlow<ExpenseEditorMode>(ExpenseEditorMode.Create())
     private val draft = MutableStateFlow(AddDraft())
     private val saveState = MutableStateFlow(SaveState())
     private val memberLoad = MutableStateFlow(MemberLoad())
     private val friendSearch = MutableStateFlow(FriendSearchState())
+
+    /** The friend-by-email row owns this; the sheet renders it in create mode only. */
+    val friendSearchState: StateFlow<FriendSearchState> = friendSearch.asStateFlow()
 
     private val localData = combine(dao.users(), dao.groups(), dao.memberships()) { users, groups, memberships ->
         Triple(users, groups, memberships.groupBy({ it.groupId }, { it.userId }))
@@ -183,13 +184,109 @@ class AddExpenseViewModel @Inject constructor(
             .flowOn(kotlinx.coroutines.Dispatchers.Default)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AddExpenseUiState())
 
+    /**
+     * Create mode never has a stored expense, so [ExpenseFormState.hasChanges] stays
+     * false and the sheet falls back to [ExpenseFormState.isDirty] (the old behaviour).
+     */
+    override val formState: StateFlow<ExpenseFormState> =
+        combine(uiState, editorMode) { state, mode -> state.toFormState(mode) }
+            .flowOn(kotlinx.coroutines.Dispatchers.Default)
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5_000),
+                ExpenseFormState(mode = ExpenseEditorMode.Create()),
+            )
+
     /** Called once when the sheet opens so a previous draft never leaks in. */
-    fun prepare() {
+    override fun prepare(mode: ExpenseEditorMode) {
+        editorMode.value = mode
         draft.value = AddDraft()
         saveState.value = SaveState()
         memberLoad.value = MemberLoad()
         friendSearch.value = FriendSearchState()
     }
+
+    /**
+     * Project the create draft onto the shared editor state. Both editors render the
+     * same [ExpenseFormState], so this is the only place that knows how a create
+     * draft is shaped:
+     *
+     * - signed in → [AddExpenseUiState.serverPeople] (group members, or you + friends
+     *   when the expense has no group) is the people list and `includedServer` the
+     *   participants;
+     * - offline → the local self/friends list is the people list and `participants()`
+     *   is the participant set, which is what `saveExpense` actually splits.
+     */
+    private fun AddExpenseUiState.toFormState(mode: ExpenseEditorMode): ExpenseFormState {
+        val people = if (serverMode) {
+            serverPeople.map { member ->
+                ExpensePerson(
+                    id = member.id,
+                    name = member.name.ifBlank { memberLabelFallback(member) },
+                    isSelf = member.isSelf || member.id == selfId,
+                    isDummy = member.isDummy,
+                )
+            }
+        } else {
+            localPeople()
+        }
+        val participants = if (serverMode) draft.includedServer else participants(this).toSet()
+        return ExpenseFormState(
+            mode = mode,
+            step = draft.step,
+            loading = false,
+            amountText = draft.amountText,
+            title = draft.title,
+            groupId = draft.groupId,
+            groupName = groups.firstOrNull { it.id == draft.groupId }?.name,
+            splitType = draft.splitType,
+            participantIds = participants,
+            rawValues = draft.rawValues,
+            payers = draft.payers,
+            selfId = selfId,
+            people = people,
+            groups = groups.map { GroupChoice(id = it.id, name = it.name) },
+            peopleLoading = membersLoading,
+            peopleError = membersError,
+            shares = emptyMap(),
+            canDelete = false,
+            saving = saving,
+            deleting = false,
+            error = error,
+            prefillNote = null,
+            hasChanges = false,
+        )
+    }
+
+    /** Offline mode: everyone who can share an expense with you, self first. */
+    private fun AddExpenseUiState.localPeople(): List<ExpensePerson> {
+        val selfPerson = self?.let {
+            ExpensePerson(id = it.id, name = it.name.ifBlank { "You" }, isSelf = true)
+        } ?: ExpensePerson(id = selfId, name = "You", isSelf = true)
+        val selectedGroup = this.draft.groupId
+        val others = if (selectedGroup != null) {
+            membersByGroup[selectedGroup].orEmpty()
+                .filter { it != selfPerson.id }
+                .map { id ->
+                    val user = friends.firstOrNull { it.id == id }
+                    ExpensePerson(
+                        id = id,
+                        name = user?.name?.ifBlank { "Member" } ?: id,
+                        isSelf = false,
+                    )
+                }
+        } else {
+            friends.map { user ->
+                ExpensePerson(id = user.id, name = user.name.ifBlank { "Friend" }, isSelf = false)
+            }
+        }
+        // Same order [participantPool] uses — friends first, you last — so the people
+        // list and the saved participant list agree on who gets a leftover paisa.
+        return (others + selfPerson).distinctBy { it.id }
+    }
+
+    private fun memberLabelFallback(member: MemberDto): String =
+        if (member.isSelf) "You" else "Member"
 
     // ---- add a friend by email (group-less splits) ----
 
@@ -240,7 +337,7 @@ class AddExpenseViewModel @Inject constructor(
         }
     }
 
-    fun onKey(ch: Char) = draft.update { d ->
+    override fun onKey(ch: Char) = draft.update { d ->
         val t = d.amountText
         val nextText = when {
             ch == '.' && (t.contains('.') || t.isEmpty()) -> t
@@ -251,7 +348,7 @@ class AddExpenseViewModel @Inject constructor(
         d.withAmountText(nextText)
     }
 
-    fun onBackspace() = draft.update { d -> d.withAmountText(d.amountText.dropLast(1)) }
+    override fun onBackspace() = draft.update { d -> d.withAmountText(d.amountText.dropLast(1)) }
 
     /** Amount changes re-spread payments so a multi-payer draft stays balanced. */
     private fun AddDraft.withAmountText(text: String): AddDraft {
@@ -260,13 +357,13 @@ class AddExpenseViewModel @Inject constructor(
         return next.copy(payers = payers)
     }
 
-    fun nextStep() = draft.update { it.copy(step = (it.step + 1).coerceAtMost(3)) }
+    override fun nextStep() = draft.update { it.copy(step = (it.step + 1).coerceAtMost(3)) }
 
-    fun previousStep() = draft.update { it.copy(step = (it.step - 1).coerceAtLeast(1)) }
+    override fun previousStep() = draft.update { it.copy(step = (it.step - 1).coerceAtLeast(1)) }
 
-    fun setTitle(title: String) = draft.update { it.copy(title = title) }
+    override fun setTitle(value: String) = draft.update { it.copy(title = value) }
 
-    fun setGroup(groupId: String?) {
+    override fun setGroup(groupId: String?) {
         viewModelScope.launch {
             val state = uiState.value
             if (state.serverMode) {
@@ -276,7 +373,6 @@ class AddExpenseViewModel @Inject constructor(
                             groupId = null,
                             includedServer = defaultServerPeople(state),
                             payers = emptyMap(),
-                            payerMode = false,
                             splitType = SplitType.EQUAL,
                             rawValues = emptyMap(),
                         )
@@ -289,7 +385,6 @@ class AddExpenseViewModel @Inject constructor(
                             groupId = groupId,
                             includedServer = serverMembers.value.map { it.id }.toSet(),
                             payers = emptyMap(),
-                            payerMode = false,
                             splitType = SplitType.EQUAL,
                             rawValues = emptyMap(),
                         )
@@ -347,7 +442,7 @@ class AddExpenseViewModel @Inject constructor(
     }
 
     /** Selecting another payer re-splits the total evenly between all selected payers. */
-    fun togglePayer(userId: String) = draft.update { d ->
+    override fun togglePayer(userId: String) = draft.update { d ->
         // an empty map means "you paid it all"; materialise that before adding someone
         val current = d.payers.ifEmpty { mapOf(uiState.value.selfId to d.amountMinor) }
         val next = current.keys.toMutableSet()
@@ -360,14 +455,9 @@ class AddExpenseViewModel @Inject constructor(
         }
     }
 
-    fun setPayerAmount(userId: String, minor: Long) = draft.update { d ->
+    override fun setPayerAmount(userId: String, value: Long) = draft.update { d ->
         if (userId !in d.payers) return@update d
-        d.copy(payers = d.payers + (userId to minor.coerceAtLeast(0)))
-    }
-
-    fun togglePayerMode() = draft.update { d ->
-        val next = !d.payerMode
-        d.copy(payerMode = next, payers = if (next) d.payers else emptyMap())
+        d.copy(payers = d.payers + (userId to value.coerceAtLeast(0)))
     }
 
     fun toggleParticipantServer(userId: String) = draft.update { d ->
@@ -385,23 +475,44 @@ class AddExpenseViewModel @Inject constructor(
         return people.associateWith { per + if (remainder > 0) { remainder--; 1L } else 0L }
     }
 
-    fun setSplitType(type: SplitType) = draft.update { it.copy(splitType = type) }
+    override fun setSplitType(type: SplitType) = draft.update { it.copy(splitType = type) }
 
-    fun toggleParticipant(userId: String) = draft.update { d ->
-        // whoever fronted the money must stay in the split
-        val payers = d.payers.keys.ifEmpty { setOf(d.paidByUserId) }
-        if (userId in payers) return@update d
-        val next = d.included.toMutableSet()
-        if (!next.add(userId)) next.remove(userId)
-        d.copy(included = next)
+    /**
+     * One participant toggle for both branches of create mode: signed in edits
+     * `includedServer`, offline edits the local `included` set that
+     * [participants] derives the split from.
+     */
+    override fun toggleParticipant(userId: String) {
+        if (uiState.value.serverMode) {
+            toggleParticipantServer(userId)
+            return
+        }
+        val selfId = uiState.value.selfId
+        draft.update { d ->
+            // whoever fronted the money stays in the split, and you are always in it
+            val payers = d.payers.keys.ifEmpty { setOf(d.paidByUserId) }
+            if (userId in payers || userId == selfId) return@update d
+            val next = (d.included + selfId).toMutableSet()
+            if (!next.remove(userId)) next.add(userId)
+            if (next.isEmpty()) return@update d
+            d.copy(included = next)
+        }
     }
 
-    fun setRawValue(userId: String, value: Long) =
+    /** Create mode's retry for the people list (the contract's [refresh] hook). */
+    override fun refresh() {
+        retryMembers()
+    }
+
+    override fun setRawValue(userId: String, value: Long) =
         draft.update { it.copy(rawValues = it.rawValues + (userId to value)) }
 
     fun participants(state: AddExpenseUiState): List<String> {
         val pool = participantPool(state)
-        return (state.draft.included.filter { it != SELF_ID } + SELF_ID).filter { it in pool }.ifEmpty { listOf(SELF_ID) }
+        val chosen = state.draft.included.filter { it != SELF_ID } + SELF_ID
+        // Pool order, so the list that is previewed is the list that is saved: the
+        // split engine hands leftover paise to the first people in the list.
+        return pool.filter { it in chosen }.ifEmpty { listOf(SELF_ID) }
     }
 
     fun participantPool(state: AddExpenseUiState): List<String> {
@@ -414,40 +525,26 @@ class AddExpenseViewModel @Inject constructor(
         return base + SELF_ID
     }
 
-    fun previewShares(state: AddExpenseUiState): List<Pair<String, Long>>? =
-        when (val result = ExpensesRepository.computeSplit(currentInput(state))) {
-            is SplitResult.Ok -> result.shares
-            is SplitResult.Invalid -> null
-        }
-
-    fun validationError(state: AddExpenseUiState): String? =
-        when (val result = ExpensesRepository.computeSplit(currentInput(state))) {
-            is SplitResult.Invalid -> result.reason
-            else -> null
-        }
-
-    // ---- server-mode split (all four types) ----
-
-    fun serverShares(state: AddExpenseUiState): List<Pair<String, Long>>? =
-        when (val result = ExpensesRepository.computeSplit(currentServerInput(state))) {
-            is SplitResult.Ok -> result.shares
-            is SplitResult.Invalid -> null
-        }
-
-    fun serverValidationError(state: AddExpenseUiState): String? =
-        when (val result = ExpensesRepository.computeSplit(currentServerInput(state))) {
-            is SplitResult.Invalid -> result.reason
-            else -> null
-        }
+    /**
+     * Signed-in participants in the order the sheet previews them (the server's
+     * member order). The preview and the request must agree, or a non-divisible
+     * EQUAL split can show one leftover paisa on a different person than it saves.
+     */
+    private fun serverParticipants(state: AddExpenseUiState): List<String> {
+        val included = state.draft.includedServer
+        val known = state.serverPeople.map { it.id }.filter { it in included }
+        val unknown = included.filter { id -> state.serverPeople.none { it.id == id } }.sorted()
+        return known + unknown
+    }
 
     private fun currentServerInput(state: AddExpenseUiState) = SplitInput(
         type = state.draft.splitType,
         totalMinor = state.draft.amountMinor,
-        participants = state.draft.includedServer.toList(),
+        participants = serverParticipants(state),
         rawValues = state.draft.rawValues,
     )
 
-    fun save(onDone: () -> Unit) {
+    override fun save(onDone: () -> Unit) {
         viewModelScope.launch {
             val state = uiState.value
             val d = state.draft
@@ -459,7 +556,7 @@ class AddExpenseViewModel @Inject constructor(
                     saveState.value = SaveState(error = "Not signed in")
                     return@launch
                 }
-                val participants = d.includedServer.toList()
+                val participants = serverParticipants(state)
                 if (participants.isEmpty()) {
                     saveState.value = SaveState(error = "Pick at least one person")
                     return@launch

@@ -18,9 +18,12 @@ import androidx.compose.ui.unit.dp
  * Step 1 — the amount. The keypad shrinks to the space actually available
  * (48–64 dp keys) and the whole block scrolls as a safety net, so Continue is
  * reachable on a 320×568 phone, in landscape, and at a large font scale.
+ *
+ * Works for both editors: it only reads [ExpenseFormState] and drives
+ * [ExpenseFormController].
  */
 @Composable
-internal fun AmountStep(state: AddExpenseUiState, viewModel: AddExpenseViewModel) {
+internal fun AmountStep(state: ExpenseFormState, controller: ExpenseFormController) {
     Column(modifier = Modifier.fillMaxSize()) {
         BoxWithConstraints(
             modifier = Modifier
@@ -36,8 +39,8 @@ internal fun AmountStep(state: AddExpenseUiState, viewModel: AddExpenseViewModel
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Keypad(
-                    onKey = viewModel::onKey,
-                    onBackspace = viewModel::onBackspace,
+                    onKey = controller::onKey,
+                    onBackspace = controller::onBackspace,
                     keyHeight = keyHeight,
                     modifier = Modifier
                         .widthIn(max = 440.dp)
@@ -47,8 +50,8 @@ internal fun AmountStep(state: AddExpenseUiState, viewModel: AddExpenseViewModel
         }
         ActionBar(
             label = "Continue",
-            enabled = state.draft.amountMinor > 0,
-            onClick = viewModel::nextStep,
+            enabled = state.amountMinor > 0,
+            onClick = controller::nextStep,
         )
     }
 }

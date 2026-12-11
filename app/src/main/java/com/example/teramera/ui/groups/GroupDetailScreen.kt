@@ -6,7 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -18,14 +17,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -42,20 +37,20 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.teramera.core.time.TimeFormat
+import com.example.teramera.ui.addexpense.ExpenseEditorMode
+import com.example.teramera.ui.addexpense.ExpenseEditorSheet
 import com.example.teramera.data.local.PaymentMethod
 import com.example.teramera.data.repository.initials
 import com.example.teramera.ui.components.ArrowBackIcon
@@ -65,7 +60,6 @@ import com.example.teramera.ui.components.GroupMascot
 import com.example.teramera.ui.components.HeaderIconButton
 import com.example.teramera.ui.components.InkHeader
 import com.example.teramera.ui.components.MoreIcon
-import com.example.teramera.ui.components.PersonChipMaxWidth
 import com.example.teramera.ui.components.PlusIcon
 import com.example.teramera.ui.components.ShareIcon
 import com.example.teramera.ui.home.Avatar
@@ -85,7 +79,6 @@ fun GroupDetailScreen(
 ) {
     val uiState by viewModel.detail.collectAsStateWithLifecycle()
     val addMemberState by viewModel.addMemberState.collectAsStateWithLifecycle()
-    val expenseEditState by viewModel.expenseEditState.collectAsStateWithLifecycle()
     val settleState by viewModel.settle.collectAsStateWithLifecycle()
     val manageState by viewModel.manage.collectAsStateWithLifecycle()
     val claimState by viewModel.claim.collectAsStateWithLifecycle()
@@ -93,6 +86,7 @@ fun GroupDetailScreen(
     var deleteOpen by remember { mutableStateOf(false) }
     var claimDismissed by remember { mutableStateOf(false) }
     var slowLoading by remember { mutableStateOf(false) }
+    var editingExpenseId by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(uiState.loading) {
         if (uiState.loading) {
             kotlinx.coroutines.delay(8_000)
@@ -194,14 +188,16 @@ fun GroupDetailScreen(
         )
     }
 
-    if (expenseEditState.visible) {
-        EditExpenseDialog(
-            state = expenseEditState,
-            members = d.members,
-            onToggleParticipant = viewModel::toggleEditParticipant,
-            onSave = viewModel::saveExpense,
-            onDelete = viewModel::deleteExpense,
-            onDismiss = viewModel::dismissEditExpense,
+    val editingId = editingExpenseId
+    if (editingId != null) {
+        // One shared three-step editor for create and edit (#47). It re-reads the
+        // expense from the server, so stale rows cannot prefill wrong numbers.
+        ExpenseEditorSheet(
+            mode = ExpenseEditorMode.Edit(editingId, d.groupId),
+            onDismiss = {
+                editingExpenseId = null
+                viewModel.refresh()
+            },
         )
     }
 
@@ -291,7 +287,7 @@ fun GroupDetailScreen(
                                     .padding(horizontal = 16.dp),
                             ) {
                                 d.expenses.forEachIndexed { index, line ->
-                                    ExpenseRow(line, onClick = { viewModel.showEditExpense(line) })
+                                    ExpenseRow(line, onClick = { editingExpenseId = line.id })
                                     if (index != d.expenses.lastIndex) Hairline()
                                 }
                             }
@@ -575,7 +571,8 @@ private fun ExpenseRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            // Non-editable rows are not tappable at all, so there is no dead click.
+            .clickable(enabled = line.canEdit, onClick = onClick)
             .padding(vertical = 14.dp),
     ) {
         Box(
@@ -1026,184 +1023,4 @@ private fun DeleteGroupDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
-}
-
-@Composable
-private fun EditExpenseDialog(
-    state: GroupDetailViewModel.ExpenseEditState,
-    members: List<com.example.teramera.data.repository.GroupMember>,
-    onToggleParticipant: (String) -> Unit,
-    onSave: (title: String, amountMinor: Long, participantIds: List<String>) -> Unit,
-    onDelete: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val line = state.line
-    var title by androidx.compose.runtime.remember(line) {
-        androidx.compose.runtime.mutableStateOf(line?.title.orEmpty())
-    }
-    var amountText by androidx.compose.runtime.remember(line) {
-        androidx.compose.runtime.mutableStateOf(
-            line?.amountMinor
-                ?.let { java.math.BigDecimal.valueOf(it, 2).stripTrailingZeros().toPlainString() }
-                .orEmpty()
-        )
-    }
-    var confirmDelete by androidx.compose.runtime.remember(line) {
-        androidx.compose.runtime.mutableStateOf(false)
-    }
-    val amountMinor = parseRupeesToMinor(amountText)
-    val canEditPeople = line?.participantIds?.isNotEmpty() == true
-    val valid = title.isNotBlank() && amountMinor != null && amountMinor > 0 &&
-        (!canEditPeople || state.participants.isNotEmpty())
-    val peopleChanged = canEditPeople && state.participants != line?.participantIds?.toSet()
-
-    androidx.compose.material3.AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = MaterialTheme.shapes.large,
-        title = { Text(if (confirmDelete) "Delete expense?" else "Edit expense") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (confirmDelete) {
-                    Text(
-                        "“${line?.title}” will be removed and everyone's balances updated.",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                } else {
-                    androidx.compose.material3.OutlinedTextField(
-                        value = title,
-                        onValueChange = { title = it },
-                        label = { Text("Description") },
-                        singleLine = true,
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    androidx.compose.material3.OutlinedTextField(
-                        value = amountText,
-                        onValueChange = { new ->
-                            // digits plus at most one dot, two decimals
-                            val filtered = new.filter { it.isDigit() || it == '.' }
-                            val dot = filtered.indexOf('.')
-                            amountText = if (dot >= 0 && filtered.length > dot + 3) {
-                                filtered.take(dot + 3)
-                            } else filtered.take(10)
-                        },
-                        label = { Text("Amount (₹)") },
-                        singleLine = true,
-                        shape = MaterialTheme.shapes.medium,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (canEditPeople && members.isNotEmpty()) {
-                        Text(
-                            "Who's included",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        // Wrapping chips, not fixed rows of three: a narrow dialog
-                        // or a long name must never squeeze a member out of view.
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            members.forEach { member ->
-                                EditMemberChip(
-                                    label = if (member.isSelf) "You" else member.name,
-                                    selected = member.id in state.participants,
-                                    onClick = { onToggleParticipant(member.id) },
-                                )
-                            }
-                        }
-                        if (peopleChanged) {
-                            Text(
-                                "Changing who's included re-splits this expense equally.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-                if (!state.error.isNullOrBlank()) {
-                    Text(state.error, color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        },
-        confirmButton = {
-            if (confirmDelete) {
-                androidx.compose.material3.TextButton(
-                    enabled = !state.busy,
-                    onClick = onDelete,
-                ) { Text(if (state.busy) "Deleting…" else "Delete", color = MaterialTheme.colorScheme.error, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) }
-            } else {
-                androidx.compose.material3.TextButton(
-                    enabled = valid && !state.busy,
-                    onClick = { amountMinor?.let { onSave(title, it, state.participants.toList()) } },
-                ) { Text("Save", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) }
-            }
-        },
-        dismissButton = {
-            if (confirmDelete) {
-                androidx.compose.material3.TextButton(onClick = { confirmDelete = false }) { Text("Keep it") }
-            } else {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (line?.canDelete == true) {
-                        androidx.compose.material3.TextButton(onClick = { confirmDelete = true }) {
-                            Text("Delete", color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                    androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Cancel") }
-                }
-            }
-        },
-    )
-}
-
-@Composable
-private fun EditMemberChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .heightIn(min = 48.dp)
-            .widthIn(max = PersonChipMaxWidth)
-            .clip(CircleShape)
-            .background(
-                if (selected) MaterialTheme.colorScheme.primaryContainer
-                else MaterialTheme.colorScheme.surfaceVariant,
-            )
-            // A toggle, not a bare click: TalkBack announces the name and the
-            // included/excluded state as one node.
-            .semantics(mergeDescendants = true) {}
-            .toggleable(
-                value = selected,
-                role = Role.Checkbox,
-                onValueChange = { onClick() },
-            )
-            .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            // Two lines keeps similarly-prefixed names distinguishable at large
-            // font scales; the chip grows rather than hiding who it is.
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-/** "12.34" -> 1234 minor units. Returns null for anything that isn't valid money. */
-private fun parseRupeesToMinor(text: String): Long? {
-    val trimmed = text.trim()
-    if (trimmed.isEmpty()) return null
-    val parts = trimmed.split('.')
-    if (parts.size > 2) return null
-    val whole = parts[0].ifEmpty { "0" }
-    val fraction = parts.getOrNull(1).orEmpty()
-    if (fraction.length > 2) return null
-    if (whole.any { !it.isDigit() } || fraction.any { !it.isDigit() }) return null
-    val rupees = whole.toLongOrNull() ?: return null
-    val paise = fraction.padEnd(2, '0').toLongOrNull() ?: return null
-    return rupees * 100 + paise
 }

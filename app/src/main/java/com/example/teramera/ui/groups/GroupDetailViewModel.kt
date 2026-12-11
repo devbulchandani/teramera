@@ -154,6 +154,7 @@ class GroupDetailViewModel @Inject constructor(
                             id = it.id,
                             title = it.title,
                             payerName = memberName(d, it.paidByUserId),
+                            canEdit = it.canEdit,
                             canDelete = it.canDelete,
                             payerCount = it.payerCount,
                             splitType = it.splitType,
@@ -161,6 +162,9 @@ class GroupDetailViewModel @Inject constructor(
                             myShareMinor = it.myShareMinor,
                             participantCount = it.participantCount,
                             participantIds = it.participantIds,
+                            paidByUserId = it.paidByUserId,
+                            shares = it.shares.associate { s -> s.userId to s.amountMinor },
+                            payments = it.payments.associate { p -> p.userId to p.amountMinor },
                             createdAt = it.createdAt,
                         )
                     },
@@ -419,88 +423,8 @@ class GroupDetailViewModel @Inject constructor(
     private fun memberName(detail: GroupDetailDto, userId: String): String =
         detail.members.firstOrNull { it.id == userId }?.name ?: "?"
 
-    // ---- edit / delete expense ----
+    // Editing an expense happens in the shared ExpenseEditorSheet (#47), which reads the
+    // expense's stored shares/payments itself; this ViewModel only refreshes afterwards.
 
-    data class ExpenseEditState(
-        val visible: Boolean = false,
-        val line: com.example.teramera.data.repository.ExpenseLine? = null,
-        val participants: Set<String> = emptySet(),
-        val busy: Boolean = false,
-        val error: String? = null,
-    )
-
-    private val expenseEdit = MutableStateFlow(ExpenseEditState())
-    val expenseEditState: StateFlow<ExpenseEditState> = expenseEdit
-
-    fun showEditExpense(line: com.example.teramera.data.repository.ExpenseLine) {
-        expenseEdit.value = ExpenseEditState(
-            visible = true,
-            line = line,
-            participants = line.participantIds.toSet(),
-        )
-    }
-
-    fun toggleEditParticipant(userId: String) {
-        val current = expenseEdit.value
-        if (!current.visible || current.busy) return
-        val next = current.participants.toMutableSet()
-        if (!next.remove(userId)) next.add(userId)
-        if (next.isEmpty()) return
-        expenseEdit.value = current.copy(participants = next)
-    }
-
-    fun dismissEditExpense() {
-        expenseEdit.value = ExpenseEditState()
-    }
-
-    fun saveExpense(title: String, amountMinor: Long, participantIds: List<String>) {
-        val line = expenseEdit.value.line ?: return
-        if (expenseEdit.value.busy) return
-        val currentPeople = line.participantIds.toSet()
-        val peopleChanged = currentPeople.isNotEmpty() && participantIds.toSet() != currentPeople
-        if (peopleChanged && participantIds.isEmpty()) {
-            expenseEdit.value = expenseEdit.value.copy(error = "Pick at least one person")
-            return
-        }
-        viewModelScope.launch {
-            expenseEdit.value = expenseEdit.value.copy(busy = true, error = null)
-            try {
-                ledgerApi.updateExpense(
-                    line.id,
-                    com.example.teramera.core.network.UpdateExpenseRequestDto(
-                        title = title.trim(),
-                        amountMinor = amountMinor,
-                        // A participant change is an explicit re-split. Keep it
-                        // predictable by splitting equally across the new list.
-                        participantIds = if (peopleChanged) participantIds else null,
-                        splitType = if (peopleChanged) "EQUAL" else null,
-                    ),
-                )
-                expenseEdit.value = ExpenseEditState()
-                syncRepository.refreshNow()
-                refresh()
-            } catch (e: Exception) {
-                expenseEdit.value =
-                    expenseEdit.value.copy(busy = false, error = e.userMessage("Couldn't update"))
-            }
-        }
-    }
-
-    fun deleteExpense() {
-        val line = expenseEdit.value.line ?: return
-        if (expenseEdit.value.busy) return
-        viewModelScope.launch {
-            expenseEdit.value = expenseEdit.value.copy(busy = true, error = null)
-            try {
-                ledgerApi.deleteExpense(line.id)
-                expenseEdit.value = ExpenseEditState()
-                syncRepository.refreshNow()
-                refresh()
-            } catch (e: Exception) {
-                expenseEdit.value =
-                    expenseEdit.value.copy(busy = false, error = e.userMessage("Couldn't delete"))
-            }
-        }
-    }
 }private fun initialsOfName(name: String): String =
     name.split(" ").filter { it.isNotBlank() }.take(2).map { it.first().uppercaseChar() }.joinToString("")

@@ -66,7 +66,8 @@ internal fun SheetCard(
 
 /**
  * Pinned primary action. It never scrolls away, and it grows with the font
- * scale instead of clipping its label.
+ * scale instead of clipping its label. [secondary] renders under the primary
+ * button inside the same pinned bar — edit mode puts its destructive delete there.
  */
 @Composable
 internal fun ActionBar(
@@ -75,6 +76,7 @@ internal fun ActionBar(
     modifier: Modifier = Modifier,
     loading: Boolean = false,
     onClick: () -> Unit,
+    secondary: (@Composable () -> Unit)? = null,
 ) {
     Column(
         modifier = modifier
@@ -106,18 +108,23 @@ internal fun ActionBar(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        secondary?.invoke()
     }
 }
 
 /** Inline validation / helper line that sits directly under a control. */
 @Composable
-internal fun FieldNote(text: String, isError: Boolean = false) {
+internal fun FieldNote(
+    text: String,
+    isError: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
     Text(
         text = text,
         style = MaterialTheme.typography.bodySmall,
         color = if (isError) MaterialTheme.colorScheme.error
         else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(top = 6.dp, start = 4.dp),
+        modifier = modifier.padding(top = 6.dp, start = 4.dp),
     )
 }
 

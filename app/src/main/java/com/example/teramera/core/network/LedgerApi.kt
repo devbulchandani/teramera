@@ -108,18 +108,30 @@ data class SpendStatsDto(
     val months: List<SpendMonthDto> = emptyList(),
 )
 
+/**
+ * One person's slice of an expense: a stored share (what they owe) or one of the
+ * sibling payment rows (what they fronted). Same wire shape for both.
+ */
+data class ShareDto(val userId: String, val amountMinor: Long)
+
 data class DeviceTokenRequestDto(val token: String)
 data class UpdateExpenseRequestDto(
     val title: String? = null,
     val amountMinor: Long? = null,
     val participantIds: List<String>? = null,
     val splitType: String? = null,
+    /** Per-person raw split values for the chosen [splitType] (paise / percent / weight). */
+    val participants: Map<String, Long>? = null,
+    /** Multi-payer rows, one per payer; their amounts must sum to [amountMinor]. */
+    val payments: List<PaymentDto>? = null,
 )
 data class GroupExpenseDto(
     val id: String,
     val parentId: String? = null,
     val title: String,
     val paidByUserId: String,
+    val canEdit: Boolean = false,
+    // Kept alongside canEdit: the worker sends both and older builds read canDelete.
     val canDelete: Boolean = false,
     val payerCount: Int = 1,
     val splitType: String = "EQUAL",
@@ -127,6 +139,8 @@ data class GroupExpenseDto(
     val myShareMinor: Long,
     val participantCount: Int,
     val participantIds: List<String> = emptyList(),
+    val shares: List<ShareDto> = emptyList(),
+    val payments: List<PaymentDto> = emptyList(),
     val createdAt: Long,
 )
 

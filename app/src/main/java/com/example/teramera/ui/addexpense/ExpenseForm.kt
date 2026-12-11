@@ -71,12 +71,19 @@ data class ExpenseFormState(
     val peopleError: String? = null,
     /** Stored shares of the expense being edited, used to prove the prefill is lossless. */
     val shares: Map<String, Long> = emptyMap(),
+    /** When the expense was created; edit mode shows the stored date instead of "now". */
+    val createdAt: Long? = null,
     val canDelete: Boolean = false,
     val saving: Boolean = false,
     val deleting: Boolean = false,
     val error: String? = null,
     /** Set when the stored split could not be represented exactly (see [ExpensePrefill]). */
     val prefillNote: String? = null,
+    /**
+     * Edit mode only: the form differs from what the server returned. Create mode
+     * leaves this false and uses [isDirty] instead.
+     */
+    val hasChanges: Boolean = false,
 ) {
     val editing: Boolean get() = mode is ExpenseEditorMode.Edit
 
@@ -92,10 +99,21 @@ data class ExpenseFormState(
     val unknownParticipantIds: Set<String>
         get() = participantIds.filterTo(mutableSetOf()) { id -> people.none { it.id == id } }
 
-    /** True when nothing has been typed yet, so closing needs no discard confirmation. */
+    /**
+     * True when nothing has been typed yet, so closing needs no discard confirmation.
+     * Being in your own split does not count: a fresh draft already includes you.
+     */
     val isDirty: Boolean
-        get() = amountMinor > 0 || title.isNotBlank() || participantIds.isNotEmpty() ||
-            rawValues.isNotEmpty() || payers.isNotEmpty() || splitType != SplitType.EQUAL
+        get() = amountMinor > 0 || title.isNotBlank() || splitType != SplitType.EQUAL ||
+            rawValues.isNotEmpty() || payers.isNotEmpty() ||
+            (participantIds - selfId).isNotEmpty()
+
+    /**
+     * Whether closing the sheet should ask before throwing work away. An edit that
+     * still matches what the server returned is not unsaved work — it just closes.
+     */
+    val needsDiscardConfirmation: Boolean
+        get() = if (editing) hasChanges else isDirty
 }
 
 /**

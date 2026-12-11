@@ -800,6 +800,349 @@ def run_team_expense_checks():
     check("team expense test cleaned up", True)
 
 
+def run_expense_edit_payments_checks():
+    """Editing payers (#47): PATCH payments[] rewrites the logical expense in one batch."""
+    edit_a, edit_b, edit_c = "edit-a", "edit-b", "edit-c"
+    edit_out = "edit-outsider"  # exists, but is never a member of the group
+    d1(
+        "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) VALUES "
+        f"('{edit_a}', NULL, '{edit_a}@example.com', 'Ana', 0), "
+        f"('{edit_b}', NULL, '{edit_b}@example.com', 'Ben', 0), "
+        f"('{edit_c}', NULL, '{edit_c}@example.com', 'Cleo', 0), "
+        f"('{edit_out}', NULL, '{edit_out}@example.com', 'Otto', 0);"
+    )
+    tok_a, tok_b = token(edit_a), token(edit_b)
+    tok_out = token(edit_out)
+    gid = call("POST", "/groups", {"name": "Edit payers"}, tok=tok_a)["id"]
+    for uid in (edit_b, edit_c):
+        call("POST", f"/groups/{gid}/members", {"userId": uid}, tok=tok_a)
+
+    def detail(tok=tok_a):
+        return call("GET", f"/groups/{gid}/detail", tok=tok)
+
+    def nets(tok=tok_a):
+        return {b["userId"]: b["netMinor"] for b in detail(tok)["balances"]}
+
+    def expense(expense_id, tok=tok_a):
+        found = [e for e in detail(tok)["expenses"] if e["id"] == expense_id]
+        assert len(found) == 1, f"expected one logical expense {expense_id}, got {detail(tok)['expenses']}"
+        return found[0]
+
+    def shares_of(entry):
+        return {s["userId"]: s["amountMinor"] for s in entry["shares"]}
+
+    def payments_of(entry):
+        return [(p["userId"], p["amountMinor"]) for p in entry["payments"]]
+
+    # ---- a single-payer EQUAL expense, edited into two payers ----
+    created = call("POST", "/expenses", {
+        "groupId": gid, "title": "Edit dinner", "amountMinor": 30000,
+        "splitType": "EQUAL", "participantIds": [edit_a, edit_b], "paidByUserId": edit_a,
+    }, tok=tok_a)
+    first_id = created["id"]
+    before = expense(first_id)
+    check(
+        "a new expense reports one payer and both stored shares",
+        before["payerCount"] == 1
+        and payments_of(before) == [(edit_a, 30000)]
+        and shares_of(before) == {edit_a: 15000, edit_b: 15000}
+        and before["amountMinor"] == 30000,
+        before,
+    )
+    created_at = before["createdAt"]
+
+    # A different member (not the creator) changes who fronted the money.
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [
+            {"userId": edit_a, "amountMinor": 20000},
+            {"userId": edit_b, "amountMinor": 10000},
+        ],
+    }, tok=tok_b)
+    multi = expense(first_id)
+    check(
+        "single payer -> two payers",
+        multi["payerCount"] == 2
+        and payments_of(multi) == [(edit_a, 20000), (edit_b, 10000)],
+        multi,
+    )
+    check(
+        "detail shares still sum to the total after a payer edit",
+        sum(s["amountMinor"] for s in multi["shares"]) == multi["amountMinor"] == 30000,
+        multi["shares"],
+    )
+    check(
+        "detail payments sum to the total after a payer edit",
+        sum(p["amountMinor"] for p in multi["payments"]) == multi["amountMinor"],
+        multi["payments"],
+    )
+    check(
+        "the rewritten split is the requested EQUAL split exactly",
+        shares_of(multi) == {edit_a: 15000, edit_b: 15000},
+        multi["shares"],
+    )
+    check(
+        "balances follow the new payer split",
+        nets() == {edit_a: 5000, edit_b: -5000},
+        nets(),
+    )
+    check(
+        "a payer edit keeps the logical id and creation date",
+        multi["id"] == first_id and multi["createdAt"] == created_at,
+        multi,
+    )
+    check(
+        "a non-creator member can change payers",
+        multi["canEdit"] is True and multi["canDelete"] is True,
+        multi,
+    )
+    stored = d1(f"SELECT created_by, created_at FROM expenses WHERE id = '{first_id}';")
+    check(
+        "the payer rewrite preserves the creator and the date",
+        '"created_by": "edit-a"' in stored and f'"created_at": {created_at}' in stored,
+        stored,
+    )
+
+    # Splitting one logical expense into two sibling rows must not double-count it.
+    group_totals = {g["id"]: g for g in call("GET", "/groups", tok=tok_a)}
+    check(
+        "a payer rewrite keeps the group total on the detail feed",
+        detail()["totalSpentMinor"] == 30000
+        and detail(tok_b)["totalSpentMinor"] == 30000,
+        detail()["totalSpentMinor"],
+    )
+    check(
+        "a payer rewrite keeps the /groups total and net",
+        group_totals[gid]["totalSpentMinor"] == 30000
+        and group_totals[gid]["netForMeMinor"] == 5000,
+        group_totals.get(gid),
+    )
+    events = [e for e in call("GET", "/activity", tok=tok_a) if e["type"] == "expense"]
+    check(
+        "activity still shows one event for the rewritten logical expense",
+        len(events) == 1
+        and events[0]["id"] == first_id
+        and events[0]["title"] == "Edit dinner"
+        and events[0]["amountMinor"] == 30000,
+        events,
+    )
+
+    # ---- a second PATCH by the same id (multi -> single) ----
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [{"userId": edit_a, "amountMinor": 30000}],
+    }, tok=tok_b)
+    single = expense(first_id)
+    check(
+        "two payers -> one payer",
+        single["payerCount"] == 1
+        and payments_of(single) == [(edit_a, 30000)]
+        and single["shares"] == [{"userId": edit_a, "amountMinor": 15000},
+                                 {"userId": edit_b, "amountMinor": 15000}],
+        single,
+    )
+    check(
+        "balances return to the single-payer values",
+        nets() == {edit_a: 15000, edit_b: -15000},
+        nets(),
+    )
+    check(
+        "a second edit by the same id keeps id and creation date",
+        single["id"] == first_id and single["createdAt"] == created_at,
+        single,
+    )
+
+    # ---- a payer does not have to be a participant (someone fronts for others) ----
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [{"userId": edit_c, "amountMinor": 30000}],
+    }, tok=tok_b)
+    fronted = expense(first_id)
+    check(
+        "a non-participant group member may be the payer",
+        payments_of(fronted) == [(edit_c, 30000)]
+        and shares_of(fronted) == {edit_a: 15000, edit_b: 15000}
+        and nets() == {edit_a: -15000, edit_b: -15000, edit_c: 30000},
+        {"payments": fronted["payments"], "nets": nets()},
+    )
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [{"userId": edit_a, "amountMinor": 30000}],
+    }, tok=tok_b)
+
+    # ---- invalid payer edits are refused and change nothing ----
+    guarded = (expense(first_id), nets())
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [
+            {"userId": edit_a, "amountMinor": 20000},
+            {"userId": edit_b, "amountMinor": 5000},
+        ],
+    }, tok=tok_b, expect=400)
+    check("payer amounts that miss the total are rejected", True)
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [{"userId": edit_a, "amountMinor": 0}],
+    }, tok=tok_b, expect=400)
+    check("a zero payer amount is rejected", True)
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [{"userId": "", "amountMinor": 30000}],
+    }, tok=tok_b, expect=400)
+    check("a payer without a userId is rejected", True)
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [{"userId": "edit-ghost", "amountMinor": 30000}],
+    }, tok=tok_b, expect=400)
+    check("an unknown payer is rejected", True)
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [{"userId": edit_out, "amountMinor": 30000}],
+    }, tok=tok_b, expect=403)
+    check("a non-member payer is rejected", True)
+    after_refusals = expense(first_id)
+    check(
+        "refused payer edits leave the expense and balances untouched",
+        after_refusals["payments"] == guarded[0]["payments"]
+        and after_refusals["shares"] == guarded[0]["shares"]
+        and after_refusals["amountMinor"] == guarded[0]["amountMinor"]
+        and nets() == guarded[1],
+        {"expense": after_refusals, "nets": nets()},
+    )
+
+    # ---- an unchanged full-body PATCH must not move a single paisa ----
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [
+            {"userId": edit_a, "amountMinor": 20000},
+            {"userId": edit_b, "amountMinor": 10000},
+        ],
+    }, tok=tok_b)
+    unchanged = expense(first_id)
+    check(
+        "a third edit by the same id lands on two payers",
+        unchanged["payerCount"] == 2 and unchanged["id"] == first_id,
+        unchanged,
+    )
+    round_trip = {
+        "title": unchanged["title"],
+        "amountMinor": unchanged["amountMinor"],
+        "participantIds": unchanged["participantIds"],
+        "splitType": unchanged["splitType"],
+        "participants": shares_of(unchanged),
+        "payments": unchanged["payments"],
+    }
+    nets_before = nets()
+    call("PATCH", f"/expenses/{first_id}", round_trip, tok=tok_b)
+    noop = expense(first_id)
+    check(
+        "saving an unchanged expense keeps every share identical",
+        noop["shares"] == unchanged["shares"] and noop["payments"] == unchanged["payments"],
+        {"before": unchanged["shares"], "after": noop["shares"]},
+    )
+    check(
+        "saving an unchanged expense keeps every balance identical",
+        nets() == nets_before,
+        {"before": nets_before, "after": nets()},
+    )
+
+    # ---- title-only and amount-only edits keep working (payments untouched) ----
+    call("PATCH", f"/expenses/{first_id}", {"title": "Edit dinner (fixed)"}, tok=tok_b)
+    renamed = expense(first_id)
+    check(
+        "a title-only edit leaves the shares alone",
+        renamed["title"] == "Edit dinner (fixed)"
+        and renamed["shares"] == noop["shares"]
+        and nets() == nets_before,
+        renamed,
+    )
+    call("PATCH", f"/expenses/{first_id}", {"amountMinor": 40000}, tok=tok_b)
+    doubled = expense(first_id)
+    check(
+        "an amount-only edit rescales payers and shares to the new total",
+        doubled["amountMinor"] == 40000
+        and sum(p["amountMinor"] for p in doubled["payments"]) == 40000
+        and sum(s["amountMinor"] for s in doubled["shares"]) == 40000
+        and doubled["id"] == first_id
+        and doubled["createdAt"] == created_at,
+        doubled,
+    )
+    # A real multi-payer re-split allocates each payer row independently, so a
+    # person's total can land a paisa off their logical target (here 20001/19999
+    # against 20000/20000). The sum invariant still has to hold exactly.
+    check(
+        "an amount-only edit keeps every share within a paisa of its target",
+        all(abs(shares_of(doubled)[uid] - 20000) <= 1 for uid in (edit_a, edit_b))
+        and shares_of(doubled)[edit_a] + shares_of(doubled)[edit_b] == 40000,
+        shares_of(doubled),
+    )
+    check(
+        "the amount edit keeps the group total on the detail feed",
+        detail()["totalSpentMinor"] == 40000,
+        detail()["totalSpentMinor"],
+    )
+    check(
+        "the amount edit keeps both payers and rebalances",
+        doubled["payerCount"] == 2
+        and payments_of(doubled) == [(edit_a, 26667), (edit_b, 13333)]
+        and sum(nets().values()) == 0
+        and nets()[edit_a] > 0 and nets()[edit_b] < 0,
+        {"payments": doubled["payments"], "nets": nets()},
+    )
+
+    # ---- a split-type change is persisted, not merely applied to the shares ----
+    typed = call("POST", "/expenses", {
+        "groupId": gid, "title": "Typed split", "amountMinor": 20000,
+        "splitType": "EQUAL", "participantIds": [edit_a, edit_b], "paidByUserId": edit_a,
+    }, tok=tok_a)
+    call("PATCH", f"/expenses/{typed['id']}", {
+        "title": "Typed split", "amountMinor": 20000, "splitType": "EXACT",
+        "participants": {edit_a: 5000, edit_b: 15000},
+        "payments": [{"userId": edit_a, "amountMinor": 20000}],
+    }, tok=tok_a)
+    typed_after = expense(typed["id"])
+    check(
+        "a split-type change is stored, not just applied to the shares",
+        typed_after["splitType"] == "EXACT"
+        and shares_of(typed_after) == {edit_a: 5000, edit_b: 15000},
+        typed_after,
+    )
+
+    # ---- a no-op save is exact even when a participant's slice is zero ----
+    zero = call("POST", "/expenses", {
+        "groupId": gid, "title": "Zero slice", "amountMinor": 30000,
+        "splitType": "EXACT", "participants": {edit_a: 30000, edit_b: 0},
+        "payments": [{"userId": edit_a, "amountMinor": 15000},
+                     {"userId": edit_b, "amountMinor": 15000}],
+    }, tok=tok_a)
+    zero_before = expense(zero["id"])
+    call("PATCH", f"/expenses/{zero['id']}", {
+        "title": "Zero slice", "amountMinor": 30000, "splitType": "EXACT",
+        "participantIds": [edit_a, edit_b],
+        "participants": {edit_a: 30000, edit_b: 0},
+        "payments": [{"userId": edit_a, "amountMinor": 15000},
+                     {"userId": edit_b, "amountMinor": 15000}],
+    }, tok=tok_a)
+    zero_after = expense(zero["id"])
+    check(
+        "a no-op edit with a zero-slice participant keeps every share",
+        shares_of(zero_after) == shares_of(zero_before)
+        and payments_of(zero_after) == payments_of(zero_before),
+        {"before": zero_before["shares"], "after": zero_after["shares"]},
+    )
+
+    call("DELETE", f"/expenses/{typed['id']}", tok=tok_a)
+    call("DELETE", f"/expenses/{zero['id']}", tok=tok_a)
+
+    # ---- an outsider still cannot edit the expense ----
+    call("PATCH", f"/expenses/{first_id}", {
+        "payments": [{"userId": edit_out, "amountMinor": 40000}],
+    }, tok=tok_out, expect=403)
+    check("a non-member cannot edit payers at all", True)
+
+    # ---- the stable id still deletes the whole logical expense ----
+    call("DELETE", f"/expenses/{first_id}", tok=tok_b)
+    final = detail()
+    check(
+        "delete by the stable id removes every payer row",
+        final["expenses"] == [] and all(b["netMinor"] == 0 for b in final["balances"]),
+        final,
+    )
+
+    call("DELETE", f"/groups/{gid}", tok=tok_a)
+    check("edit-payers test cleaned up", True)
+
+
 def run_checks():
     run_refresh_checks()
     # ---- group + multi-payer expense ----
@@ -1393,6 +1736,7 @@ def run_checks():
 
     run_settle_attribution_checks()
     run_team_expense_checks()
+    run_expense_edit_payments_checks()
 
 
 def main():

@@ -34,15 +34,23 @@ import com.example.teramera.ui.home.formatInr
  * Step 2 — the decisions, in the order people make them: what it was for, who
  * fronted it, who shares it, how it splits, and what that works out to. Each
  * block gets its own label and card instead of one long undifferentiated form.
+ *
+ * The step is shared by both editors: it reads [ExpenseFormState] and writes
+ * through [ExpenseFormController], never a concrete ViewModel. Create mode can
+ * hang its own extra UI (the "add a friend by email" row) below the participant
+ * chips through [participantsFooter]; edit mode passes nothing.
  */
 @Composable
-internal fun DetailsStep(state: AddExpenseUiState, viewModel: AddExpenseViewModel) {
-    val shares = remember(state) {
-        if (state.serverMode) viewModel.serverShares(state) else viewModel.previewShares(state)
-    }
-    val valid = remember(state) {
-        if (state.serverMode) serverSharesValid(state, viewModel) else sharesValid(state, viewModel)
-    }
+internal fun DetailsStep(
+    state: ExpenseFormState,
+    controller: ExpenseFormController,
+    participantsFooter: (@Composable () -> Unit)? = null,
+) {
+    val shares = remember(state) { ExpenseFormCalc.shares(state) }
+    val detailsValid = remember(state) { ExpenseFormCalc.detailsValid(state) }
+    val showsFooter = participantsFooter != null &&
+        state.groupId == null &&
+        state.mode is ExpenseEditorMode.Create
 
     Column(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
@@ -52,53 +60,51 @@ internal fun DetailsStep(state: AddExpenseUiState, viewModel: AddExpenseViewMode
             item {
                 FormSection("What was it for") {
                     TitleField(
-                        title = state.draft.title,
-                        onTitle = viewModel::setTitle,
+                        title = state.title,
+                        onTitle = controller::setTitle,
                     )
                 }
             }
 
             item {
                 FormSection("Who paid?") {
-                    PaidByBlock(state = state, viewModel = viewModel)
+                    PaidByBlock(state = state, controller = controller)
                 }
             }
 
-            if (state.serverMode) {
-                item {
-                    FormSection(
-                        title = "Split between · ${state.draft.includedServer.size} " +
-                            (if (state.draft.includedServer.size == 1) "person" else "people"),
-                    ) {
-                        ParticipantBlock(state = state, viewModel = viewModel)
-                    }
+            item {
+                FormSection(
+                    title = "Split between · ${state.participantIds.size} " +
+                        (if (state.participantIds.size == 1) "person" else "people"),
+                ) {
+                    ParticipantBlock(
+                        state = state,
+                        controller = controller,
+                        footer = if (showsFooter) participantsFooter else null,
+                    )
                 }
             }
 
             item {
                 FormSection("How to split?") {
                     SplitTypeSelector(
-                        selected = state.draft.splitType,
-                        onSelect = viewModel::setSplitType,
+                        selected = state.splitType,
+                        onSelect = controller::setSplitType,
                     )
                 }
             }
 
-            if (state.draft.splitType != SplitType.EQUAL) {
+            if (state.splitType != SplitType.EQUAL) {
                 item {
                     FormSection("Per person") {
-                        val people = if (state.serverMode) {
-                            state.draft.includedServer.toList()
-                        } else {
-                            viewModel.participants(state)
-                        }
+                        val people = state.orderedParticipantIds
                         SheetCard {
                             people.forEach { userId ->
                                 RawValueRow(
                                     state = state,
                                     userId = userId,
-                                    type = state.draft.splitType,
-                                    onValue = viewModel::setRawValue,
+                                    type = state.splitType,
+                                    onValue = controller::setRawValue,
                                 )
                             }
                         }
@@ -110,7 +116,6 @@ internal fun DetailsStep(state: AddExpenseUiState, viewModel: AddExpenseViewMode
                 FormSection("Split preview") {
                     PreviewBlock(
                         state = state,
-                        viewModel = viewModel,
                         shares = shares,
                         modifier = Modifier.padding(bottom = 4.dp),
                     )
@@ -120,8 +125,8 @@ internal fun DetailsStep(state: AddExpenseUiState, viewModel: AddExpenseViewMode
 
         ActionBar(
             label = "Review split",
-            enabled = state.draft.title.isNotBlank() && valid,
-            onClick = viewModel::nextStep,
+            enabled = detailsValid,
+            onClick = controller::nextStep,
         )
     }
 }
@@ -155,17 +160,13 @@ private fun TitleField(title: String, onTitle: (String) -> Unit) {
 // ---------- who paid ----------
 
 @Composable
-private fun PaidByBlock(state: AddExpenseUiState, viewModel: AddExpenseViewModel) {
-    val people = if (state.serverMode) {
-        state.serverPeople.map { it.id to memberLabel(it) }
-    } else {
-        viewModel.participantPool(state).map { it to nameOf(state, it) }
-    }
+private fun PaidByBlock(state: ExpenseFormState, controller: ExpenseFormController) {
+    val people = state.people
     val selected = state.payerIds
 
     if (people.isEmpty()) {
         Text(
-            text = if (state.membersLoading) "Loading members…" else "No people to split with yet.",
+            text = if (state.peopleLoading) "Loading members…" else "No people to split with yet.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -176,35 +177,35 @@ private fun PaidByBlock(state: AddExpenseUiState, viewModel: AddExpenseViewModel
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         contentPadding = PaddingValues(horizontal = 2.dp),
     ) {
-        items(people, key = { it.first }) { (id, label) ->
+        items(people, key = { it.id }) { person ->
             PayerAvatar(
-                name = label,
-                selected = id in selected,
-                onClick = { viewModel.togglePayer(id) },
+                name = memberLabel(person),
+                selected = person.id in selected,
+                onClick = { controller.togglePayer(person.id) },
             )
         }
     }
 
     // Per-payer amounts once more than one person is chipping in.
-    if (state.draft.payers.size > 1) {
+    if (state.payers.size > 1) {
         Spacer(Modifier.height(10.dp))
         SheetCard {
-            state.draft.payers.forEach { (uid, minor) ->
+            state.payers.forEach { (uid, minor) ->
                 PayerAmountRow(
                     name = nameOf(state, uid),
                     amountMinor = minor,
-                    onAmount = { viewModel.setPayerAmount(uid, it) },
+                    onAmount = { controller.setPayerAmount(uid, it) },
                 )
             }
         }
-        val sum = state.draft.payers.values.sum()
+        val sum = state.payers.values.sum()
         FieldNote(
-            text = if (sum == state.draft.amountMinor) {
+            text = if (sum == state.amountMinor) {
                 "Adds up to ₹${formatInr(sum)} ✓"
             } else {
-                "Adds up to ₹${formatInr(sum)} of ₹${formatInr(state.draft.amountMinor)}"
+                "Adds up to ₹${formatInr(sum)} of ₹${formatInr(state.amountMinor)}"
             },
-            isError = sum != state.draft.amountMinor,
+            isError = sum != state.amountMinor,
         )
     }
 }
@@ -212,25 +213,30 @@ private fun PaidByBlock(state: AddExpenseUiState, viewModel: AddExpenseViewModel
 // ---------- who is included ----------
 
 @Composable
-private fun ParticipantBlock(state: AddExpenseUiState, viewModel: AddExpenseViewModel) {
-    val members = state.serverPeople
+private fun ParticipantBlock(
+    state: ExpenseFormState,
+    controller: ExpenseFormController,
+    footer: (@Composable () -> Unit)?,
+) {
+    val members = state.people
     if (members.isEmpty()) {
         Text(
             text = when {
-                state.membersLoading -> "Loading members…"
-                state.membersError != null -> state.membersError
-                state.draft.groupId != null -> "No members found in this group"
+                state.peopleLoading -> "Loading members…"
+                state.peopleError != null -> state.peopleError
+                state.groupId != null -> "No members found in this group"
                 else -> "No friends yet — create a group and invite someone first"
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (!state.membersLoading && state.draft.groupId != null) {
+        if (!state.peopleLoading && state.peopleError != null) {
             TextButton(
-                onClick = viewModel::retryMembers,
+                onClick = controller::refresh,
                 modifier = Modifier.heightIn(min = 48.dp),
             ) { Text("Try again") }
         }
+        footer?.invoke()
         return
     }
 
@@ -238,61 +244,45 @@ private fun ParticipantBlock(state: AddExpenseUiState, viewModel: AddExpenseView
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        members.forEach { member ->
+        members.forEach { person ->
             MemberChip(
-                label = memberLabel(member),
-                selected = member.id in state.draft.includedServer,
-                onClick = { viewModel.toggleParticipantServer(member.id) },
+                label = memberLabel(person),
+                selected = person.id in state.participantIds,
+                onClick = { controller.toggleParticipant(person.id) },
+            )
+        }
+        // Participants the group no longer lists are still on the expense; keep a
+        // chip for them so the user can remove them instead of being stuck.
+        state.unknownParticipantIds.sorted().forEach { id ->
+            MemberChip(
+                label = nameOf(state, id),
+                selected = true,
+                onClick = { controller.toggleParticipant(id) },
             )
         }
     }
 
-    debtLabel(state, state.draft.includedServer.size)?.let {
+    debtLabel(state, state.participantIds.size)?.let {
         FieldNote(text = it)
     }
 
-    // Outside a group the only people you can split with are your friends — let
-    // the user reach one they're currently square with by email.
-    if (state.draft.groupId == null) {
-        Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = state.friendSearch.query,
-                onValueChange = viewModel::onFriendQueryChange,
-                placeholder = { Text("Add a friend's email") },
-                singleLine = true,
-                shape = MaterialTheme.shapes.small,
-                textStyle = MaterialTheme.typography.bodyMedium,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(
-                onClick = viewModel::addFriendByEmail,
-                enabled = !state.friendSearch.searching && state.friendSearch.query.isNotBlank(),
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) {
-                Text(if (state.friendSearch.searching) "Adding…" else "Add")
-            }
-        }
-        state.friendSearch.error?.let { FieldNote(text = it, isError = true) }
+    unknownPeopleNote(state)?.let {
+        FieldNote(text = it, isError = true)
     }
+
+    footer?.invoke()
 }
 
 // ---------- preview ----------
 
 @Composable
 private fun PreviewBlock(
-    state: AddExpenseUiState,
-    viewModel: AddExpenseViewModel,
+    state: ExpenseFormState,
     shares: List<Pair<String, Long>>?,
     modifier: Modifier = Modifier,
 ) {
     if (shares == null) {
-        val error = if (state.serverMode) {
-            viewModel.serverValidationError(state)
-        } else {
-            viewModel.validationError(state)
-        }
+        val error = ExpenseFormCalc.validationError(state)
         Text(
             text = error ?: "Enter per-person values above",
             style = MaterialTheme.typography.bodySmall,
@@ -315,7 +305,7 @@ private fun PreviewBlock(
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = "₹${formatInr(state.draft.amountMinor)}",
+                text = "₹${formatInr(state.amountMinor)}",
                 style = MaterialTheme.typography.titleMedium,
                 maxLines = 1,
             )

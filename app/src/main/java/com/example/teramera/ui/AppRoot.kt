@@ -80,7 +80,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import com.example.teramera.ui.activity.ActivityScreen
-import com.example.teramera.ui.addexpense.AddExpenseSheet
+import com.example.teramera.ui.addexpense.ExpenseEditorMode
+import com.example.teramera.ui.addexpense.ExpenseEditorSheet
 import com.example.teramera.ui.auth.LoginScreen
 import com.example.teramera.ui.components.ActivityIcon
 import com.example.teramera.ui.components.Baanto
@@ -419,9 +420,9 @@ private fun MainApp(
         }
 
         if (showAddExpense) {
-            AddExpenseSheet(
+            ExpenseEditorSheet(
+                mode = ExpenseEditorMode.Create(addExpenseGroupId),
                 onDismiss = { showAddExpense = false },
-                fixedGroupId = addExpenseGroupId,
             )
         }
     }
