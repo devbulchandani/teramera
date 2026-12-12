@@ -47,8 +47,8 @@ android {
         applicationId = "com.example.teramera"
         minSdk = 24
         targetSdk = 37
-        versionCode = 36
-        versionName = "0.6.16"
+        versionCode = 37
+        versionName = "0.6.17"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

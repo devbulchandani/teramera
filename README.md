@@ -125,6 +125,7 @@ then open `http://localhost:8289/opendesign/`.
 
 ## Status & notes
 
+- v0.6.17 — editing an expense uses the same three-step panel as adding one: several payers, all four split types with per-person values and delete; the prefill is lossless, so an untouched save sends no request; `PATCH /expenses/:id` takes `payments[]`
 - v0.6.16 — edit-expense member chips wrap instead of hiding people (FlowRow, two-line labels), group members are returned caller-first then by name
 - v0.6.15 — add-expense sheet can no longer be swiped away mid-form; responsive keypad/amount/rows for small phones and large font scales; the 1,064-line screen is now host + header + three steps + shared parts
 - v0.3.4 — Google-only auth, FCM push on settlements, speed pass
