@@ -8,13 +8,23 @@ teramera is an expense-splitting app for friends — create groups, add expenses
 - **Backend**: Cloudflare Worker (TypeScript/Hono) + Cloudflare D1 database
 - **Auth**: Google Sign-In only (v0.3.4)
 
+## Privacy
+
+- **Privacy policy:** <https://teramera-api.devbulchandani876.workers.dev/privacy>
+  (also `/privacy.html`). Public, no sign-in, inline styles only, served under the
+  strict page CSP. The text lives in `worker/src/privacy.ts` — update it in the same
+  PR as any change to what the app stores, and keep it honest about gaps (there is
+  still no in-app account deletion, see #17).
+- The store listing must point at that URL; `docs/privacy.html` only forwards to it
+  so the old GitHub Pages link does not rot.
+
 ## Repository layout
 
 ```
 app/       Android app (Kotlin, Compose, Hilt, Room, Retrofit)
 worker/    Cloudflare Worker API (TypeScript, Hono, D1)
 backend/   Legacy Spring Boot API — kept as reference, superseded by worker/
-docs/      GitHub Pages site (landing page + privacy policy)
+docs/      GitHub Pages site (landing page; the privacy policy is served by the Worker)
 opendesign/ Design system + hi-fi mockups (opendesign plugin)
 ```
 

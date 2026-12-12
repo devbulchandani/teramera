@@ -8,6 +8,7 @@ import {
 } from "./crypto";
 import { computeSplit, simplifyDebts, SplitType } from "./split";
 import { sendMail } from "./mail";
+import { privacyPageHtml } from "./privacy";
 
 interface Env {
     DB: D1Database;
@@ -65,7 +66,15 @@ type Row = Record<string, any>;
 app.use("*", cors());
 
 app.use(async (c, next) => {
-    if (c.req.path.startsWith("/auth/") || c.req.path === "/" || c.req.path === "/health" || c.req.path.startsWith("/invite/") || c.req.path === "/app/version") return next();
+    if (
+        c.req.path.startsWith("/auth/") ||
+        c.req.path === "/" ||
+        c.req.path === "/health" ||
+        c.req.path === "/app/version" ||
+        c.req.path === "/privacy" ||
+        c.req.path === "/privacy.html" ||
+        c.req.path.startsWith("/invite/")
+    ) return next();
     const header = c.req.header("Authorization");
     if (!header?.startsWith("Bearer ")) {
         return c.json({ message: "unauthorized" }, 401);
@@ -101,6 +110,8 @@ app.get("/", (c) => {
  li b{color:#251C15}
  li:before{content:"✓";position:absolute;left:0;color:#00848B;font-weight:700}
  small{display:block;margin-top:20px;font-size:12px;color:#877F75;line-height:1.5}
+ .legal{margin-top:14px;font-size:12.5px;color:#877F75}
+ .legal a{color:#877F75}
  .badge{display:inline-block;background:#D2EEF0;color:#00565b;font-size:11.5px;font-weight:700;padding:4px 12px;border-radius:999px;margin-bottom:14px}
 </style></head>
 <body><div class="card">
@@ -116,10 +127,22 @@ app.get("/", (c) => {
  </ul>
  <small>Version ${versionName} (build ${versionCode}) · Android 8.0+<br>
  Already installed? teramera updates itself — no app store needed.</small>
+ <div class="legal"><a href="/privacy">Privacy policy</a> · <a href="mailto:devbulchandani876@gmail.com">Contact</a></div>
 </div></body></html>`;
     applyPublicPageHeaders(c);
     return c.html(html);
 });
+
+/**
+ * Privacy policy. Public and anonymous on purpose: app stores require a URL that
+ * anyone can open, and DPDP requires the notice to be easy to find.
+ */
+const privacyHandler = (c: any) => {
+    applyPublicPageHeaders(c);
+    return c.html(privacyPageHtml(originOf(c)));
+};
+app.get("/privacy", privacyHandler);
+app.get("/privacy.html", privacyHandler);
 
 /** Lightweight health probe for uptime checks. */
 app.get("/health", (c) => c.json({ name: "teramera-api", status: "ok" }));
@@ -661,10 +684,12 @@ app.get("/users/find", async (c) => {
     }
     const [user] = await rows<UserRow>(c, "SELECT * FROM users WHERE email = ?", email);
     if (!user) return jsonError(c, 404, "No teramera user with that email yet");
+    // Name only: an email lookup is not a licence to hand out someone's phone
+    // number, and phone sign-in no longer exists (see the privacy policy, §6).
     return c.json({
         id: user.id,
         name: user.name ?? "",
-        phone: user.phone ?? "",
+        phone: "",
         email: user.email ?? "",
     });
 });

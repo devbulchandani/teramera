@@ -1407,6 +1407,8 @@ def run_checks():
     # ---- friend lookup by email (what the add-expense picker calls) ----
     found = call("GET", "/users/find?email=user-c@example.com")
     check("find user by email", found["id"] == "user-c", found)
+    # An email lookup must not disclose anything beyond the name (privacy policy, section 6).
+    check("find user by email never discloses a phone number", not found.get("phone"), found)
     # someone you're square with is still a valid split partner
     call(
         "POST",
@@ -1684,6 +1686,28 @@ def run_checks():
     check("root serves the download page", status == 200 and "<title>teramera" in landing, landing[:120])
     check("landing page links the apk", "/teramera.apk" in landing)
     check("landing page shows the shipped version", version["versionName"] in landing)
+    check("landing page links the privacy policy", 'href="/privacy"' in landing)
+
+    # ---- privacy policy: public, anonymous, safe to publish ----
+    status, privacy, headers = page_full("/privacy")
+    check("privacy policy is reachable without auth", status == 200, status)
+    check(
+        "privacy policy renders the real notice",
+        "<title>Privacy Policy" in privacy
+        and "Last updated" in privacy
+        and "devbulchandani876@gmail.com" in privacy
+        and "Deleting your account" in privacy,
+        privacy[:120],
+    )
+    check(
+        "privacy policy is served under the strict page CSP",
+        "default-src 'none'" in (headers.get("content-security-policy") or "")
+        and (headers.get("x-content-type-options") or "") == "nosniff",
+        dict(headers),
+    )
+    status, _, _ = page_full("/privacy.html")
+    check("privacy policy is also reachable as .html", status == 200, status)
+
     health = call("GET", "/health", tok="")
     check("health probe stays public json", health["status"] == "ok", health)
 
