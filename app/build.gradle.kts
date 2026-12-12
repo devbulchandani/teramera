@@ -81,6 +81,12 @@ android {
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
+                // Store reviewers (Indus Appstore / Phone Play) check the signature
+                // schemes, and v3 is the scheme that can carry a key-rotation lineage.
+                // v1 is pointless here: minSdk 24 means every device supports v2+.
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
