@@ -11,6 +11,7 @@ data class ExpenseLine(
     val id: String,
     val title: String,
     val payerName: String,
+    val canEdit: Boolean = true,
     val canDelete: Boolean = true,
     val payerCount: Int = 1,
     val splitType: String = "EQUAL",
@@ -18,6 +19,12 @@ data class ExpenseLine(
     val myShareMinor: Long,
     val participantCount: Int,
     val participantIds: List<String> = emptyList(),
+    /** First payer on the wire; [payments] holds all of them. */
+    val paidByUserId: String = "",
+    /** Stored per-person shares in paise — what the edit panel prefills from. */
+    val shares: Map<String, Long> = emptyMap(),
+    /** Per-payer amounts in paise; empty means "the single payer paid it all". */
+    val payments: Map<String, Long> = emptyMap(),
     val createdAt: Long,
 )
 

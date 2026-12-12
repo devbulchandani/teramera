@@ -57,19 +57,21 @@ import com.example.teramera.ui.theme.Paper100
  * compact summary on steps 2 and 3 so the form below has room to breathe. The
  * sheet itself pads for the status bar (and any cutout), so this block starts
  * below them and never fights the system bar icons.
+ *
+ * Shared by both editors: create says "Add expense" and picks a group, edit says
+ * "Edit expense" and shows the (fixed) group as a read-only chip — the two
+ * headers cannot drift apart.
  */
 @Composable
 internal fun AddExpenseHeader(
-    step: Int,
-    draft: AddDraft,
-    state: AddExpenseUiState,
-    fixedGroupId: String?,
+    state: ExpenseFormState,
     compact: Boolean,
     onClose: () -> Unit,
     onBack: (() -> Unit)?,
     onSelectGroup: (String?) -> Unit,
 ) {
     val cream = MaterialTheme.colorScheme.inverseOnSurface
+    val step = state.step
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -91,7 +93,7 @@ internal fun AddExpenseHeader(
                 ArrowBackIcon(tint = Paper100, size = 20.dp)
             }
             Text(
-                text = "Add expense",
+                text = if (state.editing) "Edit expense" else "Add expense",
                 style = MaterialTheme.typography.titleMedium,
                 color = cream,
                 textAlign = TextAlign.Center,
@@ -114,24 +116,25 @@ internal fun AddExpenseHeader(
 
         if (step == 1) {
             Spacer(Modifier.height(12.dp))
-            GroupPicker(
+            GroupLine(
                 state = state,
-                fixedGroupId = fixedGroupId,
                 onSelectGroup = onSelectGroup,
             )
             AmountHero(
-                amountText = draft.amountText,
+                amountText = state.amountText,
                 maxFontSize = if (compact) 40.sp else 56.sp,
             )
             if (!compact) {
-                val people = if (state.serverMode) {
-                    draft.includedServer.size
-                } else {
-                    draft.included.size
-                }
+                val people = state.participantIds.size
                 Text(
-                    text = "Equal split by default · ${people.coerceAtLeast(1)} " +
-                        if (people.coerceAtLeast(1) == 1) "person" else "people",
+                    text = if (state.editing) {
+                        // Edit prefills a real split type, so describe that one.
+                        "${splitLabel(state.splitType)} split · ${people.coerceAtLeast(1)} " +
+                            if (people.coerceAtLeast(1) == 1) "person" else "people"
+                    } else {
+                        "Equal split by default · ${people.coerceAtLeast(1)} " +
+                            if (people.coerceAtLeast(1) == 1) "person" else "people"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = cream.copy(alpha = 0.72f),
                     maxLines = 2,
@@ -139,7 +142,7 @@ internal fun AddExpenseHeader(
                 )
             }
         } else {
-            DraftSummaryLine(draft = draft, state = state, compact = compact)
+            DraftSummaryLine(state = state, compact = compact)
         }
     }
 }
@@ -210,18 +213,20 @@ private fun ProgressPills(step: Int, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * Create: a picker over "No group" + the groups you can file the expense under.
+ * Edit (or a create opened from inside a group): one read-only chip — the expense
+ * cannot change groups, so there is nothing to pick.
+ */
 @Composable
-private fun GroupPicker(
-    state: AddExpenseUiState,
-    fixedGroupId: String?,
+private fun GroupLine(
+    state: ExpenseFormState,
     onSelectGroup: (String?) -> Unit,
 ) {
-    val selectedId = state.draft.groupId
-    if (fixedGroupId != null) {
-        val name = state.groups.firstOrNull { it.id == fixedGroupId }?.name
-        if (name != null) {
-            InkChip(label = name, selected = true, onClick = null)
-        }
+    val fixedGroupId = (state.mode as? ExpenseEditorMode.Create)?.fixedGroupId
+    if (state.editing || fixedGroupId != null) {
+        val name = state.groupName ?: return
+        InkChip(label = name, selected = true, onClick = null)
         return
     }
     LazyRow(
@@ -231,14 +236,14 @@ private fun GroupPicker(
         item {
             InkChip(
                 label = "No group",
-                selected = selectedId == null,
+                selected = state.groupId == null,
                 onClick = { onSelectGroup(null) },
             )
         }
         items(state.groups, key = { it.id }) { group ->
             InkChip(
                 label = group.name,
-                selected = selectedId == group.id,
+                selected = state.groupId == group.id,
                 onClick = { onSelectGroup(group.id) },
             )
         }
@@ -313,16 +318,15 @@ private fun AmountHero(
 /** "₹500 · Goa Trip · 3 people" — context without re-showing the hero. */
 @Composable
 private fun DraftSummaryLine(
-    draft: AddDraft,
-    state: AddExpenseUiState,
+    state: ExpenseFormState,
     compact: Boolean,
 ) {
     val cream = MaterialTheme.colorScheme.inverseOnSurface
-    val groupName = state.groups.firstOrNull { it.id == draft.groupId }?.name
-    val people = if (state.serverMode) draft.includedServer.size else draft.included.size
+    val groupName = state.groupName ?: state.groups.firstOrNull { it.id == state.groupId }?.name
+    val people = state.participantIds.size
     val summary = buildString {
         append("₹")
-        append(formatInr(draft.amountMinor))
+        append(formatInr(state.amountMinor))
         append(" · ")
         append(groupName ?: "No group")
         if (!compact) {

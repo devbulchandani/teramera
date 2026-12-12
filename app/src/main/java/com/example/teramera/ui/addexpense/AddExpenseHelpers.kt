@@ -1,27 +1,28 @@
 package com.example.teramera.ui.addexpense
 
-import com.example.teramera.core.network.MemberDto
 import com.example.teramera.data.repository.SplitType
 
 /**
- * Small, pure helpers shared by the add-expense steps. Kept out of the
- * composables so the layout files stay about layout only.
+ * Small, pure helpers shared by the two editor steps. Everything here takes an
+ * [ExpenseFormState] (or a plain value) — never a ViewModel — so the same helpers
+ * work for "Add expense" and "Edit expense". Kept out of the composables so the
+ * layout files stay about layout only.
  */
 
 internal fun initialsOf(name: String): String =
     name.split(" ").filter { it.isNotBlank() }.take(2)
         .map { it.first().uppercaseChar() }.joinToString("")
 
-internal fun nameOf(state: AddExpenseUiState, userId: String): String = when {
-    userId == AddExpenseViewModel.SELF || userId == state.selfServerId -> "You"
-    else -> state.serverPeople.firstOrNull { it.id == userId }?.name?.ifBlank { "Member" }
-        ?: state.friends.firstOrNull { it.id == userId }?.name
-        ?: state.self?.takeIf { it.id == userId }?.name
+/** Display name for a person id: "You" for self, otherwise the group's name, else the id. */
+internal fun nameOf(state: ExpenseFormState, userId: String): String = when {
+    userId == state.selfId -> "You"
+    state.people.firstOrNull { it.id == userId }?.isSelf == true -> "You"
+    else -> state.people.firstOrNull { it.id == userId }?.name?.ifBlank { "Member" }
         ?: userId
 }
 
-internal fun memberLabel(member: MemberDto): String =
-    if (member.isSelf) "You" else member.name.ifBlank { "Member" }
+internal fun memberLabel(person: ExpensePerson): String =
+    if (person.isSelf) "You" else person.name.ifBlank { "Member" }
 
 internal fun splitLabel(type: SplitType): String = when (type) {
     SplitType.EQUAL -> "Equal"
@@ -39,24 +40,24 @@ internal fun splitHint(type: SplitType): String = when (type) {
 }
 
 /**
- * When exactly one person is included and someone else paid, the expense is a
+ * When exactly one person is in the split and someone else paid, the expense is a
  * one-to-one debt rather than a split. Returns a human sentence, or null.
  */
-internal fun debtLabel(state: AddExpenseUiState, includedCount: Int): String? {
+internal fun debtLabel(state: ExpenseFormState, includedCount: Int): String? {
     if (includedCount != 1) return null
-    val debtor = state.serverPeople.firstOrNull { it.id in state.draft.includedServer } ?: return null
+    val debtor = state.people.firstOrNull { it.id in state.participantIds } ?: return null
     val payerId = state.payerIds.firstOrNull() ?: return null
     if (debtor.id == payerId) return null
     val payer = if (payerId == state.selfId) "you" else nameOf(state, payerId)
     return "${memberLabel(debtor)} owes $payer the full amount"
 }
 
-internal fun sharesValid(state: AddExpenseUiState, viewModel: AddExpenseViewModel): Boolean =
-    state.draft.included.isNotEmpty() &&
-        state.draft.amountMinor > 0 &&
-        viewModel.previewShares(state) != null
-
-internal fun serverSharesValid(state: AddExpenseUiState, viewModel: AddExpenseViewModel): Boolean =
-    state.draft.includedServer.isNotEmpty() &&
-        state.draft.amountMinor > 0 &&
-        viewModel.serverShares(state) != null
+/** Amounts and shares the editor cannot show: name the people so the note is actionable. */
+internal fun unknownPeopleNote(state: ExpenseFormState): String? {
+    val unknown = state.unknownParticipantIds
+    if (unknown.isEmpty()) return null
+    val names = unknown.sorted().joinToString(", ") { nameOf(state, it) }
+    val verb = if (unknown.size == 1) "is" else "are"
+    return "$names $verb no longer in this group. Remove them from the split, or add " +
+        "them back to the group, before saving."
+}

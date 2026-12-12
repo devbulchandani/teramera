@@ -247,6 +247,46 @@ function groupExpenseRows(expenses: Row[]): Map<string, Row[]> {
     return grouped;
 }
 
+/** Stable order for the per-person lists the app prefills from. */
+function byUserId(
+    a: { userId: string; amountMinor: number },
+    b: { userId: string; amountMinor: number },
+): number {
+    return a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0;
+}
+
+/**
+ * Stored per-person shares of one logical expense: each sibling row carries its
+ * own `expense_shares`, so the logical slices are the sum across siblings.
+ */
+function logicalShareEntries(
+    logicalRows: Row[],
+    sharesByExpense: Map<string, Row[]>,
+): { userId: string; amountMinor: number }[] {
+    const perUser = new Map<string, number>();
+    for (const row of logicalRows) {
+        for (const share of sharesByExpense.get(String(row.id)) ?? []) {
+            const uid = String(share.user_id);
+            perUser.set(uid, (perUser.get(uid) ?? 0) + Number(share.share_amount_minor));
+        }
+    }
+    return [...perUser.entries()]
+        .map(([userId, amountMinor]) => ({ userId, amountMinor }))
+        .sort(byUserId);
+}
+
+/** One entry per payer row of a logical expense, summed if a payer fronts two. */
+function logicalPaymentEntries(logicalRows: Row[]): { userId: string; amountMinor: number }[] {
+    const perUser = new Map<string, number>();
+    for (const row of logicalRows) {
+        const uid = String(row.paid_by_user_id);
+        perUser.set(uid, (perUser.get(uid) ?? 0) + Number(row.amount_minor));
+    }
+    return [...perUser.entries()]
+        .map(([userId, amountMinor]) => ({ userId, amountMinor }))
+        .sort(byUserId);
+}
+
 class HttpError extends Error {
     constructor(public status: number, message: string) {
         super(message);
@@ -1172,7 +1212,9 @@ app.get("/groups/:groupId/detail", async (c) => {
 
     const expenses = await rows<Row>(
         c,
-        "SELECT * FROM expenses WHERE group_id = ? ORDER BY created_at DESC",
+        // rowid breaks ties between siblings, so the logical expense's first row
+        // (the id the PATCH rewriter keeps stable) is always the same one.
+        "SELECT * FROM expenses WHERE group_id = ? ORDER BY created_at DESC, rowid ASC",
         groupId,
     );
     const shares = expenses.length > 0
@@ -1212,6 +1254,10 @@ app.get("/groups/:groupId/detail", async (c) => {
                 .reduce((acc, s) => acc + s.share_amount_minor, 0),
             participantCount: participants.size,
             participantIds: [...participants],
+            // the editor needs the real per-person slices (to prefill EXACT /
+            // PERCENT / SHARES losslessly) and every payer row, not just the first
+            shares: logicalShareEntries(logicalRows, sharesByExpense),
+            payments: logicalPaymentEntries(logicalRows),
             createdAt: first.created_at,
         };
     });
@@ -1252,7 +1298,9 @@ app.get("/groups/:groupId/expenses", async (c) => {
     await requireMember(c, groupId, userId);
     const expenses = await rows<Row>(
         c,
-        "SELECT * FROM expenses WHERE group_id = ? ORDER BY created_at DESC",
+        // rowid breaks ties between siblings, so the logical expense's first row
+        // (the id the PATCH rewriter keeps stable) is always the same one.
+        "SELECT * FROM expenses WHERE group_id = ? ORDER BY created_at DESC, rowid ASC",
         groupId,
     );
     if (expenses.length === 0) return c.json([]);
@@ -1287,6 +1335,8 @@ app.get("/groups/:groupId/expenses", async (c) => {
                 .reduce((acc, s) => acc + s.share_amount_minor, 0),
             participantCount: participants.size,
             participantIds: [...participants],
+            shares: logicalShareEntries(logicalRows, sharesByExpense),
+            payments: logicalPaymentEntries(logicalRows),
             createdAt: first.created_at,
         };
     }));
@@ -1488,6 +1538,8 @@ app.patch("/expenses/:expenseId", async (c) => {
         participantIds?: string[];
         splitType?: SplitType;
         participants?: Record<string, number>;
+        /** explicit payers; when present the logical expense is rewritten */
+        payments?: { userId: string; amountMinor: number }[];
     }>();
     const title = body.title?.trim() ?? siblings[0].title;
     if (!title) return jsonError(c, 400, "title is required");
@@ -1534,6 +1586,37 @@ app.patch("/expenses/:expenseId", async (c) => {
         }
     }
 
+    // ---- optional explicit payers: validated completely before any write ----
+    // A payer does not have to be a participant (someone can front money for
+    // others), matching POST /expenses.
+    const payments = Array.isArray(body.payments) ? body.payments : [];
+    if (payments.length > 0) {
+        for (const payment of payments) {
+            if (!payment?.userId || !isPositiveInteger(payment.amountMinor)) {
+                return jsonError(c, 400, "Each payer needs a userId and a positive amount");
+            }
+        }
+        for (const pid of [...new Set(payments.map((p) => p.userId))]) {
+            const exists = await rows(c, "SELECT 1 AS m FROM users WHERE id = ?", pid);
+            if (exists.length === 0) return jsonError(c, 400, `Unknown user: ${pid}`);
+        }
+        if (expense.group_id) {
+            const memberRows = await rows<{ user_id: string }>(
+                c, "SELECT user_id FROM memberships WHERE group_id = ?", expense.group_id,
+            );
+            const memberSet = new Set(memberRows.map((r) => r.user_id));
+            for (const payment of payments) {
+                if (!memberSet.has(payment.userId)) {
+                    return jsonError(c, 403, `Payer is not a group member: ${payment.userId}`);
+                }
+            }
+        }
+        const paymentTotal = payments.reduce((acc, p) => acc + p.amountMinor, 0);
+        if (paymentTotal !== totalMinor) {
+            return jsonError(c, 400, "Payer amounts do not sum to the total");
+        }
+    }
+
     let targetShares: { userId: string; amountMinor: number }[];
     if (wantsResplit) {
         const splitType: SplitType = body.splitType ?? (siblings[0].split_type as SplitType) ?? "EQUAL";
@@ -1567,6 +1650,118 @@ app.patch("/expenses/:expenseId", async (c) => {
         }
     }
 
+    // ---- explicit payer rewrite: replace the whole logical expense at once ----
+    if (payments.length > 0) {
+        // The detail feed reports the first sibling (lowest rowid) as the
+        // logical id. Reuse that exact row id so a client holding the id it just
+        // fetched can keep patching (or deleting) the same expense.
+        const [canonical] = hasParent
+            ? await rows<Row>(
+                  c,
+                  "SELECT * FROM expenses WHERE parent_id = ? ORDER BY rowid LIMIT 1",
+                  parentId,
+              )
+            : [expense];
+        const canonicalId = canonical.id as string;
+        const newParentId = (expense.parent_id ?? canonicalId) as string;
+        // What the expense should claim it is: the requested split type when the
+        // client re-split, otherwise whatever it already was.
+        const splitTypeForWrite: SplitType = wantsResplit
+            ? ((body.splitType ?? siblings[0].split_type ?? "EQUAL") as SplitType)
+            : (canonical.split_type as SplitType);
+
+        const perSiblingShares = new Map<string, { userId: string; amountMinor: number }[]>();
+        for (const share of await rowsByIds<Row>(
+            c,
+            (n) => `SELECT expense_id, user_id, share_amount_minor FROM expense_shares
+             WHERE expense_id IN (${placeholders(n)})`,
+            siblingIds,
+        )) {
+            const expenseKey = String(share.expense_id);
+            const list = perSiblingShares.get(expenseKey) ?? [];
+            list.push({ userId: String(share.user_id), amountMinor: Number(share.share_amount_minor) });
+            perSiblingShares.set(expenseKey, list);
+        }
+
+        // A save that changes neither payers nor shares must not move a paisa.
+        // Pro-rata allocation rounds each payer row independently, so even an
+        // unchanged edit can drift by a paisa; in that case carry every row's
+        // stored shares over verbatim instead of re-allocating.
+        const existingPerUser = new Map<string, number>();
+        for (const share of existingShares) {
+            const uid = share.user_id as string;
+            existingPerUser.set(uid, (existingPerUser.get(uid) ?? 0) + (share.share_amount_minor as number));
+        }
+        const payerKey = (userId: string, amountMinor: number) => `${userId}:${amountMinor}`;
+        const pool = new Map<string, Row[]>();
+        for (const sib of siblings) {
+            const key = payerKey(String(sib.paid_by_user_id), Number(sib.amount_minor));
+            pool.set(key, [...(pool.get(key) ?? []), sib]);
+        }
+        const carriedRows: Row[] = [];
+        for (const payment of payments) {
+            const bucket = pool.get(payerKey(payment.userId, payment.amountMinor));
+            if (!bucket || bucket.length === 0) break;
+            carriedRows.push(bucket.shift()!);
+        }
+        const samePayments = carriedRows.length === payments.length;
+        // Stored rows only exist for non-zero shares, so compare the same way.
+        const targetNonZero = targetShares.filter((share) => share.amountMinor > 0);
+        const sameShares = targetNonZero.length === existingPerUser.size
+            && targetNonZero.every((share) => existingPerUser.get(share.userId) === share.amountMinor);
+        const keepStoredShares = samePayments && sameShares;
+
+        const statements: D1PreparedStatement[] = [];
+        for (const sib of siblings) {
+            statements.push(c.env.DB.prepare("DELETE FROM expense_shares WHERE expense_id = ?").bind(sib.id));
+        }
+        for (const sib of siblings) {
+            statements.push(c.env.DB.prepare("DELETE FROM expenses WHERE id = ?").bind(sib.id));
+        }
+        payments.forEach((payment, index) => {
+            // The first row keeps the logical id; the rest are fresh siblings.
+            const id = index === 0 ? canonicalId : crypto.randomUUID();
+            let allocation: Map<string, number>;
+            if (keepStoredShares) {
+                allocation = new Map<string, number>();
+                for (const share of perSiblingShares.get(String(carriedRows[index].id)) ?? []) {
+                    allocation.set(share.userId, share.amountMinor);
+                }
+            } else if (payments.length === 1) {
+                allocation = new Map(targetShares.map((s) => [s.userId, s.amountMinor]));
+            } else {
+                allocation = allocateByWeight(
+                    targetShares.map((s) => ({ id: s.userId, weight: s.amountMinor })),
+                    payment.amountMinor,
+                    totalMinor,
+                );
+            }
+            statements.push(
+                c.env.DB.prepare(
+                    `INSERT INTO expenses (id, group_id, paid_by_user_id, title, amount_minor, split_type, currency, fx_rate_to_group, created_at, parent_id, created_by)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                ).bind(
+                    id, canonical.group_id ?? null, payment.userId, title, payment.amountMinor,
+                    splitTypeForWrite, canonical.currency ?? "INR",
+                    canonical.fx_rate_to_group ?? 1.0, canonical.created_at, newParentId,
+                    canonical.created_by ?? null,
+                ),
+            );
+            for (const [uid, minor] of allocation.entries()) {
+                if (minor > 0) {
+                    statements.push(
+                        c.env.DB.prepare(
+                            "INSERT INTO expense_shares (expense_id, user_id, share_amount_minor) VALUES (?, ?, ?)",
+                        ).bind(id, uid, minor),
+                    );
+                }
+            }
+        });
+        // One batch = one transaction: a failure leaves the old payers intact.
+        await c.env.DB.batch(statements);
+        return c.json({ status: "updated", id: canonicalId, amountMinor: totalMinor });
+    }
+
     // Keep each payer's share of the total proportional to what they originally
     // fronted, then re-allocate the new split across those payer rows.
     const oldTotal = siblings.reduce((acc, row) => acc + row.amount_minor, 0);
@@ -1579,8 +1774,15 @@ app.patch("/expenses/:expenseId", async (c) => {
     for (const sib of siblings) {
         const payerAmount = payerAmounts.get(sib.id) ?? 0;
         statements.push(
-            c.env.DB.prepare("UPDATE expenses SET title = ?, amount_minor = ? WHERE id = ?")
-                .bind(title, payerAmount, sib.id),
+            c.env.DB.prepare(
+                wantsResplit
+                    ? "UPDATE expenses SET title = ?, amount_minor = ?, split_type = ? WHERE id = ?"
+                    : "UPDATE expenses SET title = ?, amount_minor = ? WHERE id = ?",
+            ).bind(
+                ...(wantsResplit
+                    ? [title, payerAmount, body.splitType ?? siblings[0].split_type ?? "EQUAL", sib.id]
+                    : [title, payerAmount, sib.id]),
+            ),
         );
         statements.push(
             c.env.DB.prepare("DELETE FROM expense_shares WHERE expense_id = ?").bind(sib.id),

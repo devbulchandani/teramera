@@ -322,7 +322,7 @@ internal fun MemberChip(
 
 @Composable
 internal fun ShareRow(
-    state: AddExpenseUiState,
+    state: ExpenseFormState,
     userId: String,
     amountMinor: Long,
     isPayer: Boolean,
@@ -364,12 +364,12 @@ internal fun ShareRow(
 
 @Composable
 internal fun RawValueRow(
-    state: AddExpenseUiState,
+    state: ExpenseFormState,
     userId: String,
     type: SplitType,
     onValue: (String, Long) -> Unit,
 ) {
-    val current = state.draft.rawValues[userId] ?: 0L
+    val current = state.rawValues[userId] ?: 0L
     val prefix = when (type) {
         SplitType.EXACT -> "₹"
         SplitType.PERCENT -> "%"
