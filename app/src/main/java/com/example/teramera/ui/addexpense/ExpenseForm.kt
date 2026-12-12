@@ -202,7 +202,38 @@ object ExpenseFormCalc {
         return "Payer amounts add up to ₹${formatInr(sum)}, not ₹${formatInr(state.amountMinor)}"
     }
 
-    /** True when step 2 may hand over to the review step. */
+    /** Equal share-out of [totalMinor], with the leftover paise going to the first ids. */
+    fun evenPayers(ids: Collection<String>, totalMinor: Long): Map<String, Long> {
+        val people = ids.toList()
+        if (people.isEmpty()) return emptyMap()
+        val per = totalMinor / people.size
+        var remainder = totalMinor - per * people.size
+        return people.associateWith { per + if (remainder > 0) { remainder--; 1L } else 0L }
+    }
+
+    /** True when [payers] is exactly the even share-out of [totalMinor]. */
+    fun isEvenSplit(payers: Map<String, Long>, totalMinor: Long): Boolean =
+        payers.isNotEmpty() && payers == evenPayers(payers.keys, totalMinor)
+
+    /**
+     * Payer amounts after the total changes.
+     *
+     * Only a split that is still the plain even share-out follows the new total. A
+     * hand-edited split is left exactly as typed — silently re-spreading it is how an
+     * untouched edit used to move money — and [payerError] then asks the user to
+     * rebalance before saving. An unchanged total never touches the split at all.
+     */
+    fun respreadPayers(
+        payers: Map<String, Long>,
+        oldTotalMinor: Long,
+        newTotalMinor: Long,
+    ): Map<String, Long> = when {
+        payers.isEmpty() || newTotalMinor == oldTotalMinor -> payers
+        isEvenSplit(payers, oldTotalMinor) -> evenPayers(payers.keys, newTotalMinor)
+        else -> payers
+    }
+
+
     fun detailsValid(state: ExpenseFormState): Boolean =
         state.title.isNotBlank() &&
             state.amountMinor > 0 &&

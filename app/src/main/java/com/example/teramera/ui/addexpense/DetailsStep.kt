@@ -57,6 +57,18 @@ internal fun DetailsStep(
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 12.dp),
         ) {
+            // A prefill that could not reproduce the stored shares has to be fixed
+            // here, next to the numbers — not only on the review step.
+            state.prefillNote?.let { note ->
+                item {
+                    FieldNote(
+                        text = note,
+                        isError = true,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
+            }
+
             item {
                 FormSection("What was it for") {
                     TitleField(

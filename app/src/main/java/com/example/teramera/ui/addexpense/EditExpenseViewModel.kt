@@ -51,6 +51,7 @@ class EditExpenseViewModel @Inject constructor(
         if (this.mode == edit && snapshot != null) return
         this.mode = edit
         this.snapshot = null
+        this.toggleMemory = null
         state.value = ExpenseFormState(mode = edit, loading = true)
         load()
     }
@@ -153,6 +154,7 @@ class EditExpenseViewModel @Inject constructor(
                     hasChanges = false,
                 )
                 snapshot = prefilled
+                toggleMemory = null
                 state.value = prefilled
             } catch (e: Exception) {
                 state.update {
@@ -184,11 +186,16 @@ class EditExpenseViewModel @Inject constructor(
 
     override fun onBackspace() = mutate { it.withAmountText(it.amountText.dropLast(1)) }
 
-    /** Amount changes re-spread payments so a multi-payer draft stays balanced. */
+    /**
+     * Amount edits only re-spread payers that were still the plain even share-out; a
+     * hand-edited split is left alone (and [ExpenseFormCalc.payerError] asks for a
+     * rebalance before saving). Crucially, a keystroke that does not change the amount
+     * — a rejected second ".", the 9-digit cap, a deleted-then-retyped digit — must not
+     * touch the payers at all, or an untouched expense would be saved with a new split.
+     */
     private fun ExpenseFormState.withAmountText(text: String): ExpenseFormState {
         val next = copy(amountText = text)
-        val payers = if (payers.isEmpty()) payers else evenPayers(payers.keys, next.amountMinor)
-        return next.copy(payers = payers)
+        return next.copy(payers = ExpenseFormCalc.respreadPayers(payers, amountMinor, next.amountMinor))
     }
 
     override fun setSplitType(type: SplitType) = mutate { it.copy(splitType = type) }
@@ -207,15 +214,33 @@ class EditExpenseViewModel @Inject constructor(
         }
     }
 
+    /**
+     * The payer map as it was before the last toggle, plus the map that toggle
+     * produced. Used to make "off and back on" a true undo without ever resurrecting
+     * amounts the user has since edited: a restore only happens when the current map
+     * is still exactly what the previous toggle left behind.
+     */
+    private var toggleMemory: Pair<Map<String, Long>, Map<String, Long>>? = null
+
     override fun togglePayer(userId: String) = mutate { s ->
         val current = s.payers.ifEmpty { mapOf(s.selfId to s.amountMinor) }
         val next = current.keys.toMutableSet()
         if (!next.remove(userId)) next.add(userId)
-        when {
-            next.isEmpty() -> s.copy(payers = emptyMap())
-            next.size == 1 -> s.copy(payers = mapOf(next.first() to s.amountMinor))
-            else -> s.copy(payers = evenPayers(next, s.amountMinor))
+        val restored = toggleMemory
+            ?.takeIf {
+                it.second == current &&
+                    it.first.keys == next &&
+                    it.first.values.sum() == s.amountMinor
+            }
+            ?.first
+        val result = when {
+            next.isEmpty() -> emptyMap()
+            restored != null -> restored
+            next.size == 1 -> mapOf(next.first() to s.amountMinor)
+            else -> ExpenseFormCalc.evenPayers(next, s.amountMinor)
         }
+        toggleMemory = current to result
+        s.copy(payers = result)
     }
 
     override fun setPayerAmount(userId: String, value: Long) = mutate { s ->
@@ -237,14 +262,17 @@ class EditExpenseViewModel @Inject constructor(
         val s = state.value
         if (s.saving || s.deleting || s.loading) return
 
-        saveBlocker(s)?.let { message ->
-            state.update { it.copy(error = message) }
+        // The no-op guarantee (#47): nothing changed → close, touch nothing. This has
+        // to come first: an unchanged form should not be held hostage by a validation
+        // rule about data the user did not touch. Never treat a failed load (no
+        // snapshot) as "unchanged".
+        if (!s.hasChanges && snapshot != null) {
+            onDone()
             return
         }
 
-        // The no-op guarantee (#47): nothing changed → close, touch nothing.
-        if (!s.hasChanges) {
-            onDone()
+        saveBlocker(s)?.let { message ->
+            state.update { it.copy(error = message) }
             return
         }
 
@@ -313,8 +341,10 @@ class EditExpenseViewModel @Inject constructor(
             "Couldn't work out who paid — reload the expense"
         s.unknownParticipantIds.isNotEmpty() -> unknownPeopleNote(s) ?: "Someone left this group"
         ExpenseFormCalc.payerError(s) != null -> ExpenseFormCalc.payerError(s)
+        // A prefill that could not reproduce the stored shares is unsaveable until the
+        // numbers are fixed; say that, instead of "exact amounts add up to…".
         !ExpenseFormCalc.detailsValid(s) ->
-            ExpenseFormCalc.validationError(s) ?: "Check the split values"
+            s.prefillNote ?: ExpenseFormCalc.validationError(s) ?: "Check the split values"
         else -> null
     }
 
@@ -364,14 +394,6 @@ class EditExpenseViewModel @Inject constructor(
     /** An empty payer map means "you paid it all", same as an explicit self payment. */
     private fun normalizedPayers(s: ExpenseFormState): Map<String, Long> =
         if (s.payers.isEmpty()) mapOf(s.selfId to s.amountMinor) else s.payers
-
-    private fun evenPayers(ids: Collection<String>, totalMinor: Long): Map<String, Long> {
-        val people = ids.toList()
-        if (people.isEmpty()) return emptyMap()
-        val per = totalMinor / people.size
-        var remainder = totalMinor - per * people.size
-        return people.associateWith { per + if (remainder > 0) { remainder--; 1L } else 0L }
-    }
 
     private companion object {
         const val FORBIDDEN = "Only members of this group can edit this expense."
