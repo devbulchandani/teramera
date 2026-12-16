@@ -14,8 +14,8 @@
     "directory": "./public"
   },
   "vars": {
-    "APP_VERSION_CODE": "37",
-    "APP_VERSION_NAME": "0.6.17",
+    "APP_VERSION_CODE": "38",
+    "APP_VERSION_NAME": "0.6.18",
     "FCM_PROJECT_ID": "teramera-dfbd2"
   }
 }

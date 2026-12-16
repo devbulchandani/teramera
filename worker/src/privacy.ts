@@ -11,7 +11,7 @@
  */
 
 /** Shown at the top of the page; bump whenever the text changes materially. */
-export const PRIVACY_LAST_UPDATED = "12 December 2026";
+export const PRIVACY_LAST_UPDATED = "16 December 2026";
 
 const CONTACT_EMAIL = "devbulchandani876@gmail.com";
 
@@ -73,7 +73,7 @@ export function privacyPageHtml(origin: string): string {
    <li>We collect the details of the Google account you sign in with, the expense data you and your groups enter, and a device token so we can send you notifications.</li>
    <li>Your groups can see the expenses, shares and balances you share with them. Nobody can see your data unless you are in a group together.</li>
    <li>We do not sell your data, we run no advertising or analytics trackers, and we never touch your money — teramera only records who owes whom.</li>
-   <li>You can ask us to access, correct or delete your data at any time by emailing <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>.</li>
+   <li>You can delete your account in the app (profile menu → Delete account) or ask us to access, correct or delete your data at any time by emailing <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>.</li>
   </ul>
  </div>
 
@@ -118,7 +118,7 @@ export function privacyPageHtml(origin: string): string {
   <li>No advertising identifier and no third-party advertising, analytics or crash-reporting SDKs.</li>
   <li>No bank account, card or UPI PIN details. teramera does not move money; it only records who owes whom and, at most, opens your own UPI app with the amount pre-filled.</li>
  </ul>
- <p class="muted">The app itself asks Android for three things: internet access, permission to show notifications, and permission to install the update it downloads itself. Google's Firebase messaging library, which delivers notifications, adds its standard background-messaging permissions (network state, wake lock, and receiving Firebase messages). None of these can read your location, contacts, files, camera or microphone.</p>
+ <p class="muted">The app itself asks Android for two things: internet access and permission to show notifications. It never installs apps: when a new version is available it opens the download in your browser, and Android's own installer handles the rest. Google's Firebase messaging library, which delivers notifications, adds its standard background-messaging permissions (network state, wake lock, and receiving Firebase messages). None of these can read your location, contacts, files, camera or microphone.</p>
 
  <h2>4. How we use your information</h2>
  <ul>
@@ -176,8 +176,8 @@ export function privacyPageHtml(origin: string): string {
  <p>To use any of these rights, email <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a> from the address you signed up with. We will respond within 30 days. There is no fee.</p>
 
  <h3>Deleting your account</h3>
- <p><b>The app does not have an in-app "delete account" button yet.</b> Email us from your registered address and we will delete your account for you, normally within 30 days. We delete your profile (name, email, picture, UPI ID), your sign-in and device tokens, and your group memberships.</p>
- <p>One honest caveat: expenses you shared with other people in a group belong to that group's ledger. If we deleted them outright, everyone else's balances would silently change, so we keep those records <b>without your personal identifiers</b> — the amounts and who owes whom survive, but nothing links them to you by name. You can ask us to delete those records as well; we will then remove them and tell your group members that the ledger changed.</p>
+ <p>You can delete your account in the app: open the profile menu (your avatar, top right) and choose <b>Delete account</b>. It takes effect immediately. We erase your name, email address, profile picture and UPI ID, end every sign-in session, remove your notification registration, and delete any group in which you were the only member, together with its expenses and settlements.</p>
+ <p>One honest caveat: expenses you shared with other people belong to that group's ledger. If they vanished, everyone else's balances would silently change. So in shared groups your entries stay, shown as a neutral <b>"Deleted account"</b> placeholder — the amounts and who owes whom survive, but nothing identifies you and nobody can contact you through them. If you would rather have those records removed too, email us and we will do it and tell your group members that the ledger changed. You can also email us from your registered address and we will delete the account for you within 30 days.</p>
 
  <h2>11. Children</h2>
  <p>teramera is not intended for anyone under 18. We do not knowingly collect data from children. If you believe a child has created an account, email us and we will delete it.</p>

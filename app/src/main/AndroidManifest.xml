@@ -3,8 +3,15 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!--
+      teramera does NOT install APKs itself: updates are handed to the browser.
+      Keep REQUEST_INSTALL_PACKAGES out explicitly, so a library can never add it
+      back through manifest merging. (App store review hold, Dec 2026.)
+    -->
+    <uses-permission
+        android:name="android.permission.REQUEST_INSTALL_PACKAGES"
+        tools:node="remove" />
 
     <application
         android:name=".TerameraApplication"

@@ -151,12 +151,17 @@ fun AppRoot(
             onDismissRequest = { sessionViewModel.dismissUpdate() },
             shape = MaterialTheme.shapes.large,
             title = { Text("Update teramera") },
-            text = { Text("Version ${update.versionName} is available. Update for the latest fixes and features.") },
+            text = {
+                Text(
+                    "Version ${update.versionName} is available. Your browser will open to " +
+                        "download it — install it from your notifications when it finishes.",
+                )
+            },
             confirmButton = {
                 androidx.compose.material3.TextButton(onClick = {
                     sessionViewModel.dismissUpdate()
                     sessionViewModel.startUpdate(update.apkUrl)
-                }) { Text("Update", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) }
+                }) { Text("Download update", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) }
             },
             dismissButton = {
                 androidx.compose.material3.TextButton(onClick = { sessionViewModel.dismissUpdate() }) {
@@ -223,7 +228,7 @@ class SessionViewModel @Inject constructor(
         _availableUpdate.value = null
     }
 
-    fun startUpdate(apkUrl: String) = updateManager.downloadAndInstall(apkUrl)
+    fun startUpdate(apkUrl: String) = updateManager.openDownloadPage(apkUrl)
 
     fun joinGroup(groupId: String, onJoined: (String) -> Unit) {
         viewModelScope.launch {

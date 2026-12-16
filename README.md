@@ -13,8 +13,14 @@ teramera is an expense-splitting app for friends — create groups, add expenses
 - **Privacy policy:** <https://teramera-api.devbulchandani876.workers.dev/privacy>
   (also `/privacy.html`). Public, no sign-in, inline styles only, served under the
   strict page CSP. The text lives in `worker/src/privacy.ts` — update it in the same
-  PR as any change to what the app stores, and keep it honest about gaps (there is
-  still no in-app account deletion, see #17).
+  PR as any change to what the app stores.
+- **Account deletion:** in-app, profile menu → *Delete account* (calls `DELETE /me`);
+  the Worker anonymises the profile, revokes every session and device token, and
+  removes groups where the caller was the only member. Shared ledgers keep their
+  amounts under a neutral "Deleted account" placeholder so other balances stay right.
+- **Permissions:** `INTERNET` and `POST_NOTIFICATIONS` only (plus what Firebase adds).
+  `REQUEST_INSTALL_PACKAGES` is kept out with `tools:node="remove"` — the app must
+  never install an APK itself; updates open the download in the browser.
 - The store listing must point at that URL; `docs/privacy.html` only forwards to it
   so the old GitHub Pages link does not rot.
 
@@ -38,7 +44,7 @@ opendesign/ Design system + hi-fi mockups (opendesign plugin)
 - **Per-expense participants** — exclude anyone from a specific expense
 - Debt simplification: settle up with fewer payments
 - Activity feed, multi-currency amounts (paise-accurate), offline-first with sync
-- In-app updates: the app checks the server and prompts to download new builds
+- Update check: the app asks the server whether a newer build exists and opens its download in the browser (it never installs an APK itself — no `REQUEST_INSTALL_PACKAGES`)
 
 ## Getting started
 
@@ -120,7 +126,9 @@ types, edits, settlements, activity, validation) and stops the server again. Pas
 | `POST/DELETE /devices` | FCM device-token registration |
 | `GET /` | Public download page (version + APK link) |
 | `GET /health` | Unauthenticated JSON health probe |
-| `GET /app/version` · `GET /teramera.apk` | In-app update check & APK download |
+| `GET /app/version` · `GET /teramera.apk` | Update check & APK download |
+| `GET /privacy` · `/privacy.html` | Public privacy policy (no auth) |
+| `DELETE /me` | Delete the signed-in account (anonymise, revoke sessions) |
 | `GET /invite/:groupId` | Invite landing page (deep link + APK fallback) |
 
 All expense amounts are integers in **paise** (1 ₹ = 100).
@@ -135,6 +143,7 @@ then open `http://localhost:8289/opendesign/`.
 
 ## Status & notes
 
+- v0.6.18 — `REQUEST_INSTALL_PACKAGES` removed (store review): updates now open in the browser; in-app account deletion (`DELETE /me` + profile menu) and an in-app privacy-policy link; v2+v3 APK signing
 - v0.6.17 — editing an expense uses the same three-step panel as adding one: several payers, all four split types with per-person values and delete; the prefill is lossless, so an untouched save sends no request; `PATCH /expenses/:id` takes `payments[]`
 - v0.6.16 — edit-expense member chips wrap instead of hiding people (FlowRow, two-line labels), group members are returned caller-first then by name
 - v0.6.15 — add-expense sheet can no longer be swiped away mid-form; responsive keypad/amount/rows for small phones and large font scales; the 1,064-line screen is now host + header + three steps + shared parts
@@ -169,7 +178,8 @@ Local build: `./gradlew :app:assembleRelease` →
 `app/build/outputs/apk/release/app-release.apk`.
 
 Existing installs detect the new build via the Worker's `/app/version` endpoint
-on the next launch and prompt for in-app update.
+on the next launch and offer a download; the browser handles the download and
+Android's own installer handles the install.
 
 ## License
 

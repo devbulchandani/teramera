@@ -126,7 +126,7 @@ app.get("/", (c) => {
   <li><b>Pay by UPI.</b> Settle straight from the app.</li>
  </ul>
  <small>Version ${versionName} (build ${versionCode}) · Android 8.0+<br>
- Already installed? teramera updates itself — no app store needed.</small>
+ Already installed? New builds are posted here — download the APK and install it.</small>
  <div class="legal"><a href="/privacy">Privacy policy</a> · <a href="mailto:devbulchandani876@gmail.com">Contact</a></div>
 </div></body></html>`;
     applyPublicPageHeaders(c);
@@ -511,6 +511,64 @@ app.patch("/me", async (c) => {
     await run(c, `UPDATE users SET ${updates.join(", ")} WHERE id = ?`, ...params);
     const [user] = await rows<UserRow>(c, "SELECT * FROM users WHERE id = ?", c.get("userId"));
     return c.json({ id: user.id, phone: user.phone ?? "", email: user.email ?? "", name: user.name ?? "", upiId: user.upi_id ?? "" });
+});
+
+/** The neutral name a deleted account keeps in shared ledgers, so balances stay right. */
+const DELETED_ACCOUNT_NAME = "Deleted account";
+
+/**
+ * Permanently delete the signed-in account — the in-app "delete account" flow the
+ * stores require, and the DPDP right to erasure.
+ *
+ * Personal identifiers are erased and every session and device token is revoked.
+ * Expenses shared with other people belong to their ledger, so those rows stay
+ * under a neutral "Deleted account" placeholder instead of vanishing and silently
+ * changing everyone else's balances. Groups where the caller was the only member
+ * have no one left to keep the ledger for and are removed outright.
+ */
+app.delete("/me", async (c) => {
+    const userId = c.get("userId");
+    const [user] = await rows<UserRow>(c, "SELECT * FROM users WHERE id = ?", userId);
+    if (!user) return jsonError(c, 404, "User not found");
+    if (!user.email && user.name === DELETED_ACCOUNT_NAME) {
+        // Already anonymised (e.g. a race between two taps): nothing left to erase.
+        return c.json({ status: "deleted", id: userId });
+    }
+
+    // Ledgers with nobody else in them go completely.
+    const soleGroups = await rows<{ id: string }>(
+        c,
+        `SELECT m.group_id AS id FROM memberships m
+          WHERE m.user_id = ?
+            AND (SELECT COUNT(*) FROM memberships o WHERE o.group_id = m.group_id) = 1`,
+        userId,
+    );
+    const statements: D1PreparedStatement[] = [];
+    for (const group of soleGroups) {
+        statements.push(
+            c.env.DB.prepare(
+                `DELETE FROM expense_shares WHERE expense_id IN (SELECT id FROM expenses WHERE group_id = ?)`,
+            ).bind(group.id),
+        );
+        statements.push(c.env.DB.prepare("DELETE FROM settlements WHERE group_id = ?").bind(group.id));
+        statements.push(c.env.DB.prepare("DELETE FROM expenses WHERE group_id = ?").bind(group.id));
+        statements.push(c.env.DB.prepare("DELETE FROM memberships WHERE group_id = ?").bind(group.id));
+        statements.push(c.env.DB.prepare("DELETE FROM groups WHERE id = ?").bind(group.id));
+    }
+    // The row stays because expenses/shares reference it — with nothing identifying left.
+    statements.push(
+        c.env.DB.prepare(
+            "UPDATE users SET email = NULL, phone = NULL, name = ?, avatar_url = NULL, upi_id = NULL WHERE id = ?",
+        ).bind(DELETED_ACCOUNT_NAME, userId),
+    );
+    statements.push(c.env.DB.prepare("DELETE FROM refresh_tokens WHERE user_id = ?").bind(userId));
+    statements.push(c.env.DB.prepare("DELETE FROM device_tokens WHERE user_id = ?").bind(userId));
+    if (user.phone) {
+        statements.push(c.env.DB.prepare("DELETE FROM otp_requests WHERE phone = ?").bind(user.phone));
+    }
+    // One batch = one transaction: an erasure never half-happens.
+    await c.env.DB.batch(statements);
+    return c.json({ status: "deleted", id: userId });
 });
 
 // ---------- spend tracking ----------

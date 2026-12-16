@@ -3,6 +3,7 @@ package com.example.teramera.ui.home
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.teramera.BuildConfig
+import com.example.teramera.core.auth.AuthRepository
 import com.example.teramera.core.network.TokenStore
 import com.example.teramera.core.stats.MonthSpend
 import com.example.teramera.core.stats.SpendStore
@@ -50,6 +51,12 @@ data class UpdateCheck(
     enum class Status { Idle, Checking, UpToDate, Available }
 }
 
+/** State of the in-app "delete my account" request. */
+data class AccountDeletionState(
+    val busy: Boolean = false,
+    val error: String? = null,
+)
+
 @HiltViewModel
 class HomeViewModel @Inject constructor(
     private val repository: HomeRepository,
@@ -57,6 +64,7 @@ class HomeViewModel @Inject constructor(
     private val updateManager: AppUpdateManager,
     private val tokenStore: TokenStore,
     private val spendStore: SpendStore,
+    private val authRepository: AuthRepository,
 ) : ViewModel() {
 
     private val profileStatus = MutableStateFlow(false)
@@ -82,7 +90,42 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    fun installUpdate(info: UpdateInfo) = updateManager.downloadAndInstall(info.apkUrl)
+    /**
+     * Opens the APK download in the browser. teramera no longer installs updates
+     * itself — that needed REQUEST_INSTALL_PACKAGES, which store review rejects.
+     */
+    fun installUpdate(info: UpdateInfo) = updateManager.openDownloadPage(info.apkUrl)
+
+    // ---- delete account (store requirement: an in-app path to erase your data) ----
+
+    private val _accountDeletion = MutableStateFlow(AccountDeletionState())
+    val accountDeletion: StateFlow<AccountDeletionState> = _accountDeletion
+
+    /**
+     * Deletes the account server-side (anonymises the profile, revokes every
+     * session, drops the device token) and wipes the local caches. Clearing the
+     * token store flips [AuthRepository.session] to SignedOut, so the app returns
+     * to the login screen on its own.
+     */
+    fun deleteAccount() {
+        if (_accountDeletion.value.busy) return
+        viewModelScope.launch {
+            _accountDeletion.value = AccountDeletionState(busy = true)
+            authRepository.deleteAccount().fold(
+                onSuccess = { _accountDeletion.value = AccountDeletionState() },
+                onFailure = { error ->
+                    _accountDeletion.value = AccountDeletionState(
+                        error = error.message ?: "Couldn't delete your account. Try again.",
+                    )
+                },
+            )
+        }
+    }
+
+    /** The user backed out of the confirmation. */
+    fun clearAccountDeletionError() {
+        _accountDeletion.value = _accountDeletion.value.copy(error = null)
+    }
 
     fun resetUpdateCheck() {
         _updateCheck.value = UpdateCheck()
