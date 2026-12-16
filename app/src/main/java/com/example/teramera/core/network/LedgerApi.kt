@@ -173,6 +173,15 @@ interface LedgerApi {
     @PATCH("me")
     suspend fun updateMe(@Body body: UpdateMeRequestDto): MeDto
 
+    /**
+     * Permanently deletes the signed-in account: the server anonymises the profile,
+     * revokes every session and removes the device token. Shared group ledgers keep
+     * their amounts under a neutral "Deleted account" placeholder so other people's
+     * balances stay correct (see the privacy policy, section 10).
+     */
+    @DELETE("me")
+    suspend fun deleteMe(): Map<String, String>
+
     @GET("activity")
     suspend fun activity(): List<ActivityEventDto>
 

@@ -1143,6 +1143,95 @@ def run_expense_edit_payments_checks():
     check("edit-payers test cleaned up", True)
 
 
+def run_account_deletion_checks():
+    """In-app account deletion (#17): erases identity, revokes sessions, keeps shared ledgers correct."""
+    del_owner, del_friend = "del-owner", "del-friend"
+    d1(
+        "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) VALUES "
+        f"('{del_owner}', NULL, '{del_owner}@example.com', 'Dana', 0), "
+        f"('{del_friend}', NULL, '{del_friend}@example.com', 'Femi', 0);"
+    )
+    tok_owner, tok_friend = token(del_owner), token(del_friend)
+
+    shared_gid = call("POST", "/groups", {"name": "Shared ledger"}, tok=tok_owner)["id"]
+    call("POST", f"/groups/{shared_gid}/members", {"userId": del_friend}, tok=tok_owner)
+    call("POST", "/expenses", {
+        "groupId": shared_gid, "title": "Shared dinner", "amountMinor": 30000,
+        "splitType": "EQUAL", "participantIds": [del_owner, del_friend], "paidByUserId": del_owner,
+    }, tok=tok_owner)
+    solo_gid = call("POST", "/groups", {"name": "Solo ledger"}, tok=tok_owner)["id"]
+    call("POST", "/expenses", {
+        "groupId": solo_gid, "title": "Solo lunch", "amountMinor": 5000,
+        "splitType": "EQUAL", "participantIds": [del_owner], "paidByUserId": del_owner,
+    }, tok=tok_owner)
+    call("POST", "/devices", {"token": "del-device-token"}, tok=tok_owner)
+    refresh = seed_refresh_token(del_owner)
+
+    before = call("GET", f"/groups/{shared_gid}/detail", tok=tok_friend)
+    check("shared ledger exists before deletion", before["totalSpentMinor"] == 30000, before["totalSpentMinor"])
+
+    deleted = call("DELETE", "/me", tok=tok_owner)
+    check("delete account answers deleted", deleted.get("status") == "deleted", deleted)
+
+    # ---- identity is gone ----
+    rows_txt = d1(f"SELECT email, phone, name, avatar_url, upi_id FROM users WHERE id = '{del_owner}';")
+    check(
+        "deleted account keeps no personal identifiers",
+        '"email": null' in rows_txt
+        and '"phone": null' in rows_txt
+        and '"avatar_url": null' in rows_txt
+        and '"upi_id": null' in rows_txt
+        and "Deleted account" in rows_txt,
+        rows_txt,
+    )
+    call("GET", f"/users/find?email={del_owner}@example.com", tok=tok_friend, expect=404)
+    check("deleted email is no longer discoverable", True)
+
+    # ---- every credential is dead ----
+    call("POST", "/auth/refresh", {"refreshToken": refresh}, tok="", expect=401)
+    check("a deleted account's refresh token is rejected", True)
+    devices_txt = d1(f"SELECT COUNT(*) AS n FROM device_tokens WHERE user_id = '{del_owner}';")
+    check("the device token is removed", '"n": 0' in devices_txt, devices_txt)
+
+    # ---- a ledger with nobody else in it goes completely ----
+    solo_txt = d1(f"SELECT COUNT(*) AS n FROM groups WHERE id = '{solo_gid}';")
+    solo_expenses = d1(f"SELECT COUNT(*) AS n FROM expenses WHERE group_id = '{solo_gid}';")
+    check(
+        "a group where the caller was the only member is deleted",
+        '"n": 0' in solo_txt and '"n": 0' in solo_expenses,
+        {"groups": solo_txt, "expenses": solo_expenses},
+    )
+
+    # ---- a shared ledger stays, under a neutral placeholder ----
+    after = call("GET", f"/groups/{shared_gid}/detail", tok=tok_friend)
+    names = [m["name"] for m in after["members"]]
+    nets = {b["userId"]: b["netMinor"] for b in after["balances"]}
+    exp = after["expenses"][0]
+    share_ids = sorted(s["userId"] for s in exp["shares"])
+    check(
+        "shared ledger survives with a neutral placeholder member",
+        after["totalSpentMinor"] == 30000
+        and names == ["Femi", "Deleted account"]
+        and share_ids == sorted([del_owner, del_friend]),
+        {"members": names, "total": after["totalSpentMinor"], "shares": exp["shares"]},
+    )
+    check(
+        "everyone else's balances are unchanged by the deletion",
+        nets.get(del_friend) == -15000 and nets.get(del_owner) == 15000,
+        nets,
+    )
+    check(
+        "delete is idempotent for the same account",
+        call("DELETE", "/me", tok=tok_owner).get("status") == "deleted",
+    )
+    me = call("GET", "/me", tok=tok_friend)
+    check("the other member's account is untouched", me["id"] == del_friend, me)
+
+    # The creator (the deleted account) is the only one who may delete the group.
+    call("DELETE", f"/groups/{shared_gid}", tok=tok_owner)
+    check("account-deletion test cleaned up", True)
+
+
 def run_checks():
     run_refresh_checks()
     # ---- group + multi-payer expense ----
@@ -1761,6 +1850,7 @@ def run_checks():
     run_settle_attribution_checks()
     run_team_expense_checks()
     run_expense_edit_payments_checks()
+    run_account_deletion_checks()
 
 
 def main():

@@ -84,9 +84,12 @@ fun HomeScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val updateCheck by viewModel.updateCheck.collectAsStateWithLifecycle()
+    val accountDeletion by viewModel.accountDeletion.collectAsStateWithLifecycle()
     HomeContent(
         state = state,
         updateCheck = updateCheck,
+        accountDeletion = accountDeletion,
+        onDeleteAccount = viewModel::deleteAccount,
         versionName = viewModel.versionName,
         versionCode = viewModel.versionCode,
         onAddExpense = onAddExpense,
@@ -107,6 +110,8 @@ enum class HomeTab(val label: String) { Friends("Friends"), Groups("Groups"), Al
 fun HomeContent(
     state: HomeUiState,
     updateCheck: UpdateCheck = UpdateCheck(),
+    accountDeletion: AccountDeletionState = AccountDeletionState(),
+    onDeleteAccount: () -> Unit = {},
     versionName: String = com.example.teramera.BuildConfig.VERSION_NAME,
     versionCode: Int = com.example.teramera.BuildConfig.VERSION_CODE,
     onAddExpense: () -> Unit = {},
@@ -122,6 +127,7 @@ fun HomeContent(
     var selectedTab by remember { mutableIntStateOf(0) }
     var profileOpen by remember { mutableStateOf(false) }
     var versionOpen by remember { mutableStateOf(false) }
+    var deleteOpen by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopBar(
@@ -132,7 +138,15 @@ fun HomeContent(
             onOpenVersion = { versionOpen = true },
             darkTheme = darkTheme,
             onToggleTheme = onToggleTheme,
+            onOpenDelete = { deleteOpen = true },
         )
+        if (deleteOpen) {
+            DeleteAccountDialog(
+                state = accountDeletion,
+                onConfirm = onDeleteAccount,
+                onDismiss = { if (!accountDeletion.busy) deleteOpen = false },
+            )
+        }
         if (profileOpen) {
             ProfileDialog(
                 state = state,
@@ -233,8 +247,10 @@ internal fun TopBar(
     onOpenVersion: () -> Unit = {},
     darkTheme: Boolean = false,
     onToggleTheme: () -> Unit = {},
+    onOpenDelete: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
     val cream = MaterialTheme.colorScheme.inverseOnSurface
     InkHeader {
         Row(
@@ -324,6 +340,27 @@ internal fun TopBar(
                             onClick = {
                                 menuOpen = false
                                 onLogout()
+                            },
+                        )
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Privacy policy") },
+                            onClick = {
+                                menuOpen = false
+                                runCatching {
+                                    context.startActivity(
+                                        android.content.Intent(
+                                            android.content.Intent.ACTION_VIEW,
+                                            android.net.Uri.parse(PRIVACY_POLICY_URL),
+                                        ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    )
+                                }
+                            },
+                        )
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Delete account", color = MaterialTheme.colorScheme.error) },
+                            onClick = {
+                                menuOpen = false
+                                onOpenDelete()
                             },
                         )
                     }
@@ -787,7 +824,7 @@ private fun VersionDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "teramera installs its own updates, so there's no app store to wait on.",
+                    "A new version opens the download in your browser — Android then asks you to install it. teramera never installs apps itself.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -819,7 +856,7 @@ private fun VersionDialog(
         confirmButton = {
             if (available != null) {
                 androidx.compose.material3.TextButton(onClick = { onInstall(available) }) {
-                    Text("Update now", fontWeight = FontWeight.Bold)
+                    Text("Download update", fontWeight = FontWeight.Bold)
                 }
             } else {
                 androidx.compose.material3.TextButton(
@@ -830,6 +867,66 @@ private fun VersionDialog(
         },
         dismissButton = {
             androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Done") }
+        },
+    )
+}
+
+/** The public, anonymous privacy policy served by the teramera Worker. */
+private const val PRIVACY_POLICY_URL = "https://teramera-api.devbulchandani876.workers.dev/privacy"
+
+/**
+ * Store requirement: an in-app path to erase the account. The explanation is
+ * explicit about what stays (shared ledger amounts under a neutral placeholder)
+ * so nobody is surprised after tapping Delete.
+ */
+@Composable
+private fun DeleteAccountDialog(
+    state: AccountDeletionState,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = MaterialTheme.shapes.large,
+        title = { Text("Delete your account?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "This can't be undone. Your profile, sign-in sessions and notification " +
+                        "registration are deleted, and so is any group where you were the only member.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    "In groups you share with other people, your expenses stay in the ledger " +
+                        "as a neutral \"Deleted account\" placeholder, so everyone else's balances " +
+                        "remain correct. Nothing there identifies you.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                state.error?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(
+                enabled = !state.busy,
+                onClick = onConfirm,
+            ) {
+                Text(
+                    text = if (state.busy) "Deleting…" else "Delete account",
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(enabled = !state.busy, onClick = onDismiss) {
+                Text("Keep my account")
+            }
         },
     )
 }
