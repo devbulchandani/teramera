@@ -197,3 +197,70 @@ export function privacyPageHtml(origin: string): string {
  </footer>
 </div></body></html>`;
 }
+
+/**
+ * Public "delete your account" page — the data-deletion request URL app stores
+ * ask for, and a plain web mirror of the in-app flow (profile menu → Delete
+ * account). Anyone can open it without signing in; the only actions it offers
+ * are the in-app steps and a mailto link, so there is nothing to secure here.
+ */
+export function deleteAccountPageHtml(origin: string): string {
+    return `<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Delete your account — teramera</title>
+<meta name="description" content="How to delete your teramera account and data, inside the app or by email, and what is removed.">
+<style>
+ body{font-family:-apple-system,system-ui,'Segoe UI',sans-serif;background:#FBF9F4;color:#251C15;margin:0;padding:40px 20px 72px;line-height:1.65}
+ .wrap{max-width:680px;margin:0 auto}
+ .logo{font-size:28px;font-weight:800;letter-spacing:-1.2px;margin:0 0 18px}
+ .tere{color:#825EA9}.mera{color:#00848B}
+ h1{font-size:28px;line-height:1.25;margin:0 0 6px;letter-spacing:-.6px}
+ .meta{color:#877F75;font-size:13.5px;margin:0 0 26px}
+ h2{font-size:18px;margin:30px 0 8px}
+ p,li{font-size:15.5px}
+ p{margin:0 0 12px}
+ ol,ul{padding-left:22px;margin:0 0 12px}
+ li{margin:0 0 7px}
+ a{color:#00848B}
+ .steps{background:#F5F1E8;border-radius:18px;padding:18px 22px 18px 40px;margin:0 0 8px}
+ .muted{color:#5B5046}
+ footer{margin-top:40px;padding-top:18px;border-top:1px solid #E6DFD2;font-size:14px;color:#5B5046}
+ footer a{color:#5B5046}
+</style>
+</head><body><div class="wrap">
+ <div class="logo"><span class="tere">tere</span><span class="mera">mera</span></div>
+ <h1>Delete your teramera account</h1>
+ <p class="meta">Last updated ${PRIVACY_LAST_UPDATED} · Works for the teramera Android app and the teramera service</p>
+
+ <p>You can delete your account and personal data at any time. It is free, and it takes effect immediately.</p>
+
+ <h2>Option 1 — inside the app (fastest)</h2>
+ <ol class="steps">
+  <li>Open teramera and sign in.</li>
+  <li>Tap your <b>profile picture</b> at the top right of the Home screen.</li>
+  <li>Choose <b>Delete account</b>, then confirm with <b>Delete account</b> again.</li>
+ </ol>
+ <p class="muted">This signs you out and deletes the data described below straight away.</p>
+
+ <h2>Option 2 — by email</h2>
+ <p>If you cannot open the app, email <a href="mailto:${CONTACT_EMAIL}?subject=Delete%20my%20teramera%20account">${CONTACT_EMAIL}</a> from your registered Google address and ask us to delete your account. We will do it and confirm within 30 days.</p>
+
+ <h2>What gets deleted</h2>
+ <ul>
+  <li>Your profile: name, email address, phone number (if any), profile picture and UPI ID.</li>
+  <li>Every sign-in session and refresh token — you are signed out everywhere.</li>
+  <li>Your notification registration (device token).</li>
+  <li>Any group where you were the only member, together with its expenses and settlements.</li>
+ </ul>
+
+ <h2>What stays</h2>
+ <p>Expenses you shared with other people belong to that group's ledger. If they vanished, everyone else's balances would silently change. So those entries stay, shown under a neutral <b>"Deleted account"</b> placeholder: the amounts and who owes whom survive, but nothing identifies you and nobody can contact you through them. Ask us by email if you want those removed as well.</p>
+
+ <h2>Questions</h2>
+ <p>See the <a href="${origin}/privacy">privacy policy</a> for the full picture, or email <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>.</p>
+
+ <footer><a href="${origin}/">← Back to teramera</a> · <a href="${origin}/privacy">Privacy policy</a></footer>
+</div></body></html>`;
+}

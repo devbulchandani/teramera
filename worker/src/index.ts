@@ -8,7 +8,7 @@ import {
 } from "./crypto";
 import { computeSplit, simplifyDebts, SplitType } from "./split";
 import { sendMail } from "./mail";
-import { privacyPageHtml } from "./privacy";
+import { deleteAccountPageHtml, privacyPageHtml } from "./privacy";
 
 interface Env {
     DB: D1Database;
@@ -73,6 +73,8 @@ app.use(async (c, next) => {
         c.req.path === "/app/version" ||
         c.req.path === "/privacy" ||
         c.req.path === "/privacy.html" ||
+        c.req.path === "/delete-account" ||
+        c.req.path === "/delete-account.html" ||
         c.req.path.startsWith("/invite/")
     ) return next();
     const header = c.req.header("Authorization");
@@ -121,7 +123,7 @@ app.get("/", (c) => {
  <p>Add an expense however you like — equal, exact, shares or percent, even paid by several people. teramera keeps every balance fair and settles up with fewer payments thanks to debt simplification.</p>
  <a class="btn btn-primary" href="${apkUrl}">Download teramera</a>
  <ul>
-  <li><b>Works offline.</b> Log expenses on a trip and sync when you're back.</li>
+  <li><b>Built for groups.</b> Invite friends with a link and everyone sees the same balances.</li>
   <li><b>Fair to the paisa.</b> Splits always add up exactly.</li>
   <li><b>Pay by UPI.</b> Settle straight from the app.</li>
  </ul>
@@ -143,6 +145,14 @@ const privacyHandler = (c: any) => {
 };
 app.get("/privacy", privacyHandler);
 app.get("/privacy.html", privacyHandler);
+
+/** Public page for the store's "data deletion request" field; mirrors the in-app flow. */
+const deleteAccountHandler = (c: any) => {
+    applyPublicPageHeaders(c);
+    return c.html(deleteAccountPageHtml(originOf(c)));
+};
+app.get("/delete-account", deleteAccountHandler);
+app.get("/delete-account.html", deleteAccountHandler);
 
 /** Lightweight health probe for uptime checks. */
 app.get("/health", (c) => c.json({ name: "teramera-api", status: "ok" }));
@@ -841,6 +851,7 @@ app.get("/invite/:groupId", async (c) => {
  <a class="btn btn-primary" href="intent://invite/${safeGroupId}#Intent;scheme=teramera;package=com.example.teramera;S.browser_fallback_url=${encodeURIComponent(apkUrl)};end">Open in app &amp; join</a>
  <a class="btn btn-secondary" href="${safeApkUrl}">Download the app first</a>
  <small>Opening the link above joins this group automatically after you sign in.</small>
+ <div class="legal"><a href="/privacy">Privacy policy</a> · <a href="mailto:devbulchandani876@gmail.com">Contact</a></div>
 </div></body></html>`;
     return c.html(html);
 });

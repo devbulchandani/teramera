@@ -1776,6 +1776,7 @@ def run_checks():
     check("landing page links the apk", "/teramera.apk" in landing)
     check("landing page shows the shipped version", version["versionName"] in landing)
     check("landing page links the privacy policy", 'href="/privacy"' in landing)
+    check("landing page no longer claims offline writing", "Works offline" not in landing)
 
     # ---- privacy policy: public, anonymous, safe to publish ----
     status, privacy, headers = page_full("/privacy")
@@ -1796,6 +1797,15 @@ def run_checks():
     )
     status, _, _ = page_full("/privacy.html")
     check("privacy policy is also reachable as .html", status == 200, status)
+
+    # ---- public data-deletion page (the store asks for a URL) ----
+    status, dele, _ = page_full("/delete-account")
+    check(
+        "delete-account page is public and explains both routes",
+        status == 200 and "Delete your teramera account" in dele
+        and "Delete account" in dele and "Option 2" in dele,
+        status,
+    )
 
     health = call("GET", "/health", tok="")
     check("health probe stays public json", health["status"] == "ok", health)
