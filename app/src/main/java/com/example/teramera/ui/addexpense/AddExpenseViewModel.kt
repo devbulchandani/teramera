@@ -56,6 +56,26 @@ data class AddDraft(
     val amountMinor: Long get() = parseAmountMinor(amountText)
 }
 
+/**
+ * Keeps the create draft consistent with the groups that are valid in the active
+ * mode.
+ *
+ * A draft filed under a group that no longer exists falls back to "No group" (and
+ * forgets its server-side participants, which belonged to that group). A personal
+ * draft — `groupId == null` — is ALWAYS valid and must be returned untouched.
+ *
+ * Regression note (v0.6.18, reported Dec 2026): this used to be written as
+ * `if (!effectiveGroups.any { it.id == d.groupId })`, which is true for a null
+ * group, so every emission wiped `includedServer`. In the Add-expense sheet's
+ * "Split between" step the chips rendered but a tap was undone before the UI
+ * could show it — nobody could be selected on a "No group" expense.
+ */
+internal fun normaliseCreateDraft(draft: AddDraft, validGroupIds: Collection<String>): AddDraft {
+    val selected = draft.groupId ?: return draft
+    if (selected in validGroupIds) return draft
+    return draft.copy(groupId = null, includedServer = emptySet())
+}
+
 /** "Add a friend by email" — how a group-less split reaches someone you're square with. */
 data class FriendSearchState(
     val query: String = "",
@@ -159,11 +179,7 @@ class AddExpenseViewModel @Inject constructor(
         combine(localData, serverData, draft, saveState, memberLoad) { (users, localGroups, membersByGroup), server, d, save, load ->
             val useServer = server.loggedIn
             val effectiveGroups = if (useServer) server.syncedGroups else localGroups
-            var draftOut = d
-            // keep the selected group valid for whichever mode is active
-            if (!effectiveGroups.any { it.id == d.groupId }) {
-                draftOut = d.copy(groupId = null, includedServer = emptySet())
-            }
+            val draftOut = normaliseCreateDraft(d, effectiveGroups.map { it.id })
             AddExpenseUiState(
                 draft = draftOut,
                 self = users.firstOrNull { it.isSelf },

@@ -143,6 +143,7 @@ then open `http://localhost:8289/opendesign/`.
 
 ## Status & notes
 
+- v0.6.19 — fix: on a "No group" Add expense the "Split between" chips ignored every tap — the draft normaliser treated the valid null group as missing and wiped the selection
 - v0.6.18 — `REQUEST_INSTALL_PACKAGES` removed (store review): updates now open in the browser; in-app account deletion (`DELETE /me` + profile menu) and an in-app privacy-policy link; v2+v3 APK signing
 - v0.6.17 — editing an expense uses the same three-step panel as adding one: several payers, all four split types with per-person values and delete; the prefill is lossless, so an untouched save sends no request; `PATCH /expenses/:id` takes `payments[]`
 - v0.6.16 — edit-expense member chips wrap instead of hiding people (FlowRow, two-line labels), group members are returned caller-first then by name
