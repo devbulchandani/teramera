@@ -1777,6 +1777,13 @@ def run_checks():
     check("landing page shows the shipped version", version["versionName"] in landing)
     check("landing page links the privacy policy", 'href="/privacy"' in landing)
     check("landing page no longer claims offline writing", "Works offline" not in landing)
+    check(
+        "landing page shows the PhonePe Appstore button and QR",
+        "phonepeappstore.com/apps/finance/teramera/com.example.teramera" in landing
+        and "Get teramera on the PhonePe Appstore" in landing
+        and 'class="qr-box"' in landing
+        and 'aria-label="QR code to open teramera in the PhonePe Appstore"' in landing,
+    )
 
     # ---- privacy policy: public, anonymous, safe to publish ----
     status, privacy, headers = page_full("/privacy")
