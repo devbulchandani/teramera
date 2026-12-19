@@ -9,6 +9,7 @@ import {
 import { computeSplit, simplifyDebts, SplitType } from "./split";
 import { sendMail } from "./mail";
 import { deleteAccountPageHtml, privacyPageHtml } from "./privacy";
+import { STORE_QR_MODULES, STORE_QR_PATH, STORE_URL } from "./store-qr";
 
 interface Env {
     DB: D1Database;
@@ -107,6 +108,11 @@ app.get("/", (c) => {
  p{font-size:15px;color:#5B5046;line-height:1.5;margin:0 0 24px}
  .btn{display:block;padding:16px;border-radius:16px;text-decoration:none;font-weight:700;font-size:15.5px;margin-bottom:12px}
  .btn-primary{background:#00848B;color:#fff}
+ .btn-secondary{background:transparent;border:1.5px solid #D8D0C2;color:#251C15;padding:14px}
+ .qr{margin:22px 0 0;display:flex;flex-direction:column;align-items:center}
+ .qr-box{background:#fff;border-radius:20px;padding:14px;width:164px;box-shadow:0 2px 10px rgba(37,28,21,.06)}
+ .qr-box svg{display:block;width:100%;height:auto}
+ .qr figcaption{margin-top:9px;font-size:12px;line-height:1.4;color:#5B5046;max-width:250px}
  ul{list-style:none;padding:0;margin:26px 0 0;text-align:left}
  li{font-size:14px;color:#5B5046;line-height:1.5;margin-bottom:12px;padding-left:26px;position:relative}
  li b{color:#251C15}
@@ -117,11 +123,18 @@ app.get("/", (c) => {
  .badge{display:inline-block;background:#D2EEF0;color:#00565b;font-size:11.5px;font-weight:700;padding:4px 12px;border-radius:999px;margin-bottom:14px}
 </style></head>
 <body><div class="card">
- <div class="badge">ANDROID APP</div>
+ <div class="badge">ANDROID APP · ON PHONEPE APPSTORE</div>
  <div class="logo"><span class="tere">tere</span><span class="mera">mera</span></div>
  <h1>Split expenses, skip the awkwardness</h1>
  <p>Add an expense however you like — equal, exact, shares or percent, even paid by several people. teramera keeps every balance fair and settles up with fewer payments thanks to debt simplification.</p>
- <a class="btn btn-primary" href="${apkUrl}">Download teramera</a>
+ <a class="btn btn-primary" href="${escapeHtml(STORE_URL)}" rel="noopener">Get teramera on the PhonePe Appstore</a>
+ <a class="btn btn-secondary" href="${apkUrl}">Download APK directly</a>
+ <figure class="qr">
+  <div class="qr-box">
+   <svg viewBox="0 0 ${STORE_QR_MODULES} ${STORE_QR_MODULES}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="QR code to open teramera in the PhonePe Appstore" shape-rendering="crispEdges"><path fill="#251C15" d="${STORE_QR_PATH}"/></svg>
+  </div>
+  <figcaption>Scan with your phone to open teramera in the PhonePe Appstore.</figcaption>
+ </figure>
  <ul>
   <li><b>Built for groups.</b> Invite friends with a link and everyone sees the same balances.</li>
   <li><b>Fair to the paisa.</b> Splits always add up exactly.</li>
