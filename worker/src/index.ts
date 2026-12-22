@@ -18,13 +18,15 @@ interface Env {
     RESEND_API_KEY?: string;
     INVITE_FROM_EMAIL?: string;
     APP_BASE_URL?: string;
-    APK_DOWNLOAD_URL?: string;
     SMTP_HOST?: string;
     SMTP_PORT?: string;
     SMTP_USER?: string;
     SMTP_PASS?: string;
     APP_VERSION_CODE?: string;
     APP_VERSION_NAME?: string;
+    /** Version actually live on the PhonePe Appstore; `/app/version` advertises only this. */
+    STORE_VERSION_CODE?: string;
+    STORE_VERSION_NAME?: string;
     FCM_PROJECT_ID?: string;
     FCM_CLIENT_EMAIL?: string;
     FCM_PRIVATE_KEY?: string;
@@ -72,6 +74,7 @@ app.use(async (c, next) => {
         c.req.path === "/" ||
         c.req.path === "/health" ||
         c.req.path === "/app/version" ||
+        c.req.path === "/teramera.apk" ||
         c.req.path === "/privacy" ||
         c.req.path === "/privacy.html" ||
         c.req.path === "/delete-account" ||
@@ -88,12 +91,12 @@ app.use(async (c, next) => {
     await next();
 });
 
-/** Public download page — the app's "website" and the link shared with new people. */
+/** Public landing page — the app's "website" and the link shared with new people. */
 app.get("/", (c) => {
-    const origin = originOf(c);
-    const apkUrl = c.env.APK_DOWNLOAD_URL || `${origin}/teramera.apk`;
-    const versionName = c.env.APP_VERSION_NAME || "1.0";
-    const versionCode = Number(c.env.APP_VERSION_CODE || 1);
+    // The version a new visitor can actually get: what the store lists, not a build
+    // that is still in store review (APP_VERSION_* is the repo build identity).
+    const versionName = c.env.STORE_VERSION_NAME || c.env.APP_VERSION_NAME || "1.0";
+    const versionCode = Number(c.env.STORE_VERSION_CODE || c.env.APP_VERSION_CODE || 1);
     const html = `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>teramera — split expenses with friends</title>
@@ -108,7 +111,6 @@ app.get("/", (c) => {
  p{font-size:15px;color:#5B5046;line-height:1.5;margin:0 0 24px}
  .btn{display:block;padding:16px;border-radius:16px;text-decoration:none;font-weight:700;font-size:15.5px;margin-bottom:12px}
  .btn-primary{background:#00848B;color:#fff}
- .btn-secondary{background:transparent;border:1.5px solid #D8D0C2;color:#251C15;padding:14px}
  .qr{margin:22px 0 0;display:flex;flex-direction:column;align-items:center}
  .qr-box{background:#fff;border-radius:20px;padding:14px;width:164px;box-shadow:0 2px 10px rgba(37,28,21,.06)}
  .qr-box svg{display:block;width:100%;height:auto}
@@ -128,7 +130,6 @@ app.get("/", (c) => {
  <h1>Split expenses, skip the awkwardness</h1>
  <p>Add an expense however you like — equal, exact, shares or percent, even paid by several people. teramera keeps every balance fair and settles up with fewer payments thanks to debt simplification.</p>
  <a class="btn btn-primary" href="${escapeHtml(STORE_URL)}" rel="noopener">Get teramera on the PhonePe Appstore</a>
- <a class="btn btn-secondary" href="${apkUrl}">Download APK directly</a>
  <figure class="qr">
   <div class="qr-box">
    <svg viewBox="0 0 ${STORE_QR_MODULES} ${STORE_QR_MODULES}" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="QR code to open teramera in the PhonePe Appstore" shape-rendering="crispEdges"><path fill="#251C15" d="${STORE_QR_PATH}"/></svg>
@@ -141,7 +142,7 @@ app.get("/", (c) => {
   <li><b>Pay by UPI.</b> Settle straight from the app.</li>
  </ul>
  <small>Version ${versionName} (build ${versionCode}) · Android 8.0+<br>
- Already installed? New builds are posted here — download the APK and install it.</small>
+ Already installed? Updates arrive through the PhonePe Appstore.</small>
  <div class="legal"><a href="/privacy">Privacy policy</a> · <a href="mailto:devbulchandani876@gmail.com">Contact</a></div>
 </div></body></html>`;
     applyPublicPageHeaders(c);
@@ -172,13 +173,30 @@ app.get("/health", (c) => c.json({ name: "teramera-api", status: "ok" }));
 
 /** Current APK version — the app polls this on launch to offer in-app updates. */
 app.get("/app/version", (c) => {
-    const origin = originOf(c);
+    // The app polls this to decide whether an update exists; never let an edge or
+    // HTTP cache serve a stale answer across a release.
+    c.header("Cache-Control", "no-store");
     return c.json({
-        versionCode: Number(c.env.APP_VERSION_CODE || 1),
-        versionName: c.env.APP_VERSION_NAME || "1.0",
-        apkUrl: c.env.APK_DOWNLOAD_URL || `${origin}/teramera.apk`,
+        // What is live on the store right now: a build still in store review must not
+        // be advertised, or installed apps would be sent to a listing that cannot
+        // update them yet. STORE_VERSION_* falls back to APP_VERSION_*.
+        versionCode: Number(c.env.STORE_VERSION_CODE || c.env.APP_VERSION_CODE || 1),
+        versionName: c.env.STORE_VERSION_NAME || c.env.APP_VERSION_NAME || "1.0",
+        // teramera ships through the PhonePe Appstore. `storeUrl` is the canonical
+        // field; `apkUrl` is kept and points at the same listing so builds <=
+        // v0.6.19 (which open `apkUrl` in a browser) land on the store rather
+        // than on a dead APK URL.
+        storeUrl: STORE_URL,
+        apkUrl: STORE_URL,
     });
 });
+
+/**
+ * Legacy direct-download URL. teramera is no longer distributed as a file from
+ * this Worker: old links, bookmarks and older app builds are redirected to the
+ * PhonePe Appstore listing. (The static APK was removed from ./public.)
+ */
+app.get("/teramera.apk", (c) => c.redirect(STORE_URL, 302));
 
 // ---------- helpers ----------
 
@@ -835,10 +853,8 @@ app.get("/invite/:groupId", async (c) => {
     if (!UUID_RE.test(groupId)) return c.text("Invite not found", 404);
     const [group] = await rows<GroupRow>(c, "SELECT id FROM groups WHERE id = ?", groupId);
     if (!group) return c.text("Invite not found", 404);
-    const origin = originOf(c);
-    const apkUrl = c.env.APK_DOWNLOAD_URL || `${origin}/teramera.apk`;
     const safeGroupId = escapeHtml(groupId);
-    const safeApkUrl = escapeHtml(apkUrl);
+    const safeStoreUrl = escapeHtml(STORE_URL);
     const html = `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>teramera — group invite</title>
@@ -861,8 +877,8 @@ app.get("/invite/:groupId", async (c) => {
  <div class="logo"><span class="tere">tere</span><span class="mera">mera</span></div>
  <h1>You've been invited to a group</h1>
  <p>Split expenses with friends fairly — add expenses your way, settle up with fewer payments thanks to debt simplification.</p>
- <a class="btn btn-primary" href="intent://invite/${safeGroupId}#Intent;scheme=teramera;package=com.example.teramera;S.browser_fallback_url=${encodeURIComponent(apkUrl)};end">Open in app &amp; join</a>
- <a class="btn btn-secondary" href="${safeApkUrl}">Download the app first</a>
+ <a class="btn btn-primary" href="intent://invite/${safeGroupId}#Intent;scheme=teramera;package=com.example.teramera;S.browser_fallback_url=${encodeURIComponent(STORE_URL)};end">Open in app &amp; join</a>
+ <a class="btn btn-secondary" href="${safeStoreUrl}">Get teramera on the PhonePe Appstore</a>
  <small>Opening the link above joins this group automatically after you sign in.</small>
  <div class="legal"><a href="/privacy">Privacy policy</a> · <a href="mailto:devbulchandani876@gmail.com">Contact</a></div>
 </div></body></html>`;

@@ -266,4 +266,10 @@ interface LedgerApi {
     suspend fun appVersion(): AppVersionDto
 }
 
-data class AppVersionDto(val versionCode: Int, val versionName: String, val apkUrl: String)
+data class AppVersionDto(
+    val versionCode: Int,
+    val versionName: String,
+    val apkUrl: String = "",
+    /** PhonePe Appstore listing — the only place the app is distributed from. */
+    val storeUrl: String? = null,
+)

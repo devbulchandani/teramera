@@ -14,8 +14,13 @@
     "directory": "./public"
   },
   "vars": {
-    "APP_VERSION_CODE": "39",
-    "APP_VERSION_NAME": "0.6.19",
+    "APP_VERSION_CODE": "40",
+    "APP_VERSION_NAME": "0.6.20",
+    // The version the PhonePe Appstore lists today (what /app/version advertises and
+    // the app's update prompt compares against). Bump these to the new build only
+    // AFTER PhonePe approves it in the store; APP_VERSION_* above stays the repo build.
+    "STORE_VERSION_CODE": "39",
+    "STORE_VERSION_NAME": "0.6.19",
     "FCM_PROJECT_ID": "teramera-dfbd2"
   }
 }

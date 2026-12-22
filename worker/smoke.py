@@ -223,6 +223,21 @@ def page(path):
     return status, body
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def raw_get(path):
+    """GET a path without following redirects -> (status, headers)."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(BASE + path, timeout=15) as r:
+            return r.status, r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers
+
+
 def check(label, cond, detail=""):
     if not cond:
         raise AssertionError(f"{label} failed {detail}")
@@ -1766,14 +1781,33 @@ def run_checks():
     run_debt_balance_checks()
 
     # ---- app version link is scheme-correct locally ----
+    STORE = "https://www.phonepeappstore.com/apps/finance/teramera/com.example.teramera/?page=details&id=com.example.teramera"
     version = call("GET", "/app/version")
     check("version endpoint reachable without auth", version["versionCode"] >= 1, version)
-    check("apk url matches request origin", version["apkUrl"] == f"{BASE}/teramera.apk", version)
+    check("version endpoint points at the PhonePe Appstore", version.get("storeUrl") == STORE, version)
+    _, ver_headers = raw_get("/app/version")
+    check(
+        "version endpoint is not cacheable",
+        (ver_headers.get("cache-control") or "") == "no-store",
+        ver_headers.get("cache-control"),
+    )
+    check("legacy apkUrl also points at the store", version.get("apkUrl") == STORE, version)
 
-    # ---- public landing page (the download site) ----
+    # ---- the old direct-download URL now redirects to the store ----
+    status, headers = raw_get("/teramera.apk")
+    check(
+        "legacy apk url redirects to the PhonePe Appstore",
+        status in (301, 302, 307, 308) and (headers.get("location") or "") == STORE,
+        (status, headers.get("location")),
+    )
+
+    # ---- public landing page ----
     status, landing = page("/")
     check("root serves the download page", status == 200 and "<title>teramera" in landing, landing[:120])
-    check("landing page links the apk", "/teramera.apk" in landing)
+    check(
+        "landing page no longer offers a direct APK download",
+        "/teramera.apk" not in landing and "Download APK" not in landing,
+    )
     check("landing page shows the shipped version", version["versionName"] in landing)
     check("landing page links the privacy policy", 'href="/privacy"' in landing)
     check("landing page no longer claims offline writing", "Works offline" not in landing)
