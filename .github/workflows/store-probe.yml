@@ -1,0 +1,88 @@
+name: store-probe
+
+# TEMPORARY diagnostic (delete once the release upload is verified):
+# downloads a signed APK artifact from a release run and exercises the PhonePe
+# Appstore Update API from a fast ubuntu runner. Nothing is printed that could
+# reveal the key — only HTTP status and the API's response body.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Run id that holds the teramera-release-apk artifact'
+        required: true
+      shape:
+        description: 'Upload body shape to try: official | ours'
+        required: false
+        default: 'official'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fetch signed APK artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/apkdl && mkdir -p /tmp/apkdl
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" -n teramera-release-apk -D /tmp/apkdl
+          APK=$(find /tmp/apkdl -type f -name '*.apk' | head -1)
+          echo "artifact apk: $APK"
+          ls -la "$APK"
+          sha256sum "$APK"
+          cp "$APK" /tmp/app-release.apk
+          /usr/bin/time -f 'download+copy %es' true 2>/dev/null || true
+
+      - name: Read-only — account + app details (does the key work?)
+        env:
+          INDUS_API_KEY: ${{ secrets.INDUS_API_KEY }}
+        run: |
+          set -uo pipefail
+          if [ -z "${INDUS_API_KEY:-}" ]; then echo "INDUS_API_KEY missing"; exit 1; fi
+          CODE=$(curl --silent --show-error --max-time 60 -o /tmp/details.txt -w "%{http_code}" \
+            "https://developer-api.phonepeappstore.com/devtools/app/details/com.example.teramera" \
+            -H "Authorization: O-Bearer ${INDUS_API_KEY}")
+          echo "GET /app/details -> HTTP ${CODE}"
+          python3 - <<'PY' || head -c 1500 /tmp/details.txt
+          import json
+          try:
+              d = json.load(open('/tmp/details.txt'))
+          except Exception:
+              print(open('/tmp/details.txt').read()[:1500]); raise SystemExit(0)
+          data = d.get('data', d) if isinstance(d, dict) else d
+          def brief(x, depth=0):
+              if isinstance(x, dict):
+                  return {k: (v if isinstance(v, (str, int, float, bool)) or v is None else
+                              ('<%d items>' % len(v) if isinstance(v, list) else '{...}'))
+                          for k, v in x.items() if depth < 2}
+              return str(x)[:200]
+          print(json.dumps(brief(data), ensure_ascii=False)[:1800])
+          PY
+
+      - name: Upload to PhonePe Appstore
+        env:
+          INDUS_API_KEY: ${{ secrets.INDUS_API_KEY }}
+          SHAPE: ${{ inputs.shape }}
+        run: |
+          set -uo pipefail
+          URL="https://developer-api.phonepeappstore.com/devtools/apk/upgrade/com.example.teramera"
+          NOTES="teramera v0.6.20 - signed release build. Updates are delivered through the PhonePe Appstore."
+          if [ "$SHAPE" = "ours" ]; then
+            CODE=$(curl --silent --show-error --max-time 300 -o /tmp/resp.txt -w "%{http_code}" \
+              -X POST "$URL" -H "Authorization: O-Bearer ${INDUS_API_KEY}" \
+              --form "file=@/tmp/app-release.apk;type=application/vnd.android.package-archive" \
+              --form-string "releaseNotes=${NOTES}")
+          else
+            CODE=$(curl --silent --show-error --max-time 300 -o /tmp/resp.txt -w "%{http_code}" \
+              -X POST "$URL" -H "Authorization: O-Bearer ${INDUS_API_KEY}" -H "Content-Type: multipart/form-data" \
+              -F "file=@/tmp/app-release.apk" -F "releaseNotes=${NOTES}")
+          fi
+          echo "shape=${SHAPE} -> HTTP ${CODE}"
+          head -c 2000 /tmp/resp.txt || true
+          echo
