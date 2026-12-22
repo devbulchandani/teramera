@@ -181,13 +181,21 @@ CI reads the same key from repo secrets: `ANDROID_KEYSTORE_BASE64` (base64 of th
 Bump `versionCode`/`versionName` in `app/build.gradle.kts` and `worker/wrangler.jsonc`,
 commit, then `git tag v0.X.Y && git push origin v0.X.Y`. The `.github/workflows/release.yml`
 workflow builds and signs the APK, verifies the signature, uploads it as a workflow
-artifact (for the store console), deploys the Worker (if `CLOUDFLARE_API_TOKEN` /
-`CLOUDFLARE_ACCOUNT_ID` secrets are configured), and creates a notes-only GitHub release.
-Upload the signed APK to the PhonePe Appstore console. Once PhonePe approves the build,
-bump `STORE_VERSION_CODE`/`STORE_VERSION_NAME` in `worker/wrangler.jsonc` to it and
-redeploy the Worker — `/app/version` advertises the *store-live* version (it never
-announces a build still in review), and that is what the in-app update prompt compares
-against. `APP_VERSION_CODE`/`APP_VERSION_NAME` stay the repo build identity (CI checks
+artifact, **uploads it to the PhonePe Appstore** through the Update API
+(`POST /devtools/apk/upgrade/com.example.teramera` with the `INDUS_API_KEY` repo secret,
+release notes = the tag), and creates a notes-only GitHub release. The API key comes from
+the developer console → Tools & Resources → PhonePe Appstore Update API → Enable API; it
+only works because the app is already published, and only one version may be under review
+at a time (the upload step says so if PhonePe answers 409).
+Once PhonePe approves the build, bump `STORE_VERSION_CODE`/`STORE_VERSION_NAME` in
+`worker/wrangler.jsonc` to it and redeploy the Worker — `/app/version` advertises the
+*store-live* version (it never announces a build still in review), and that is what the
+in-app update prompt compares against.
+
+Note: the last step of `release.yml` (`Deploy Worker`) is expected to fail because the
+repo's `CLOUDFLARE_API_TOKEN` secret is rejected by Cloudflare (code 9109). Everything
+before it — build, sign, verify, artifact, store upload, GitHub release — has already run
+by then; deploy the Worker manually with `cd worker && npx wrangler deploy`. `APP_VERSION_CODE`/`APP_VERSION_NAME` stay the repo build identity (CI checks
 they match the APK). Never commit or serve the APK from the Worker.
 
 Local build: `./gradlew :app:assembleRelease` →

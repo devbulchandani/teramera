@@ -158,6 +158,69 @@ jobs:
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
 
+      # PhonePe Appstore Update API (Tools & Resources -> Enable API in the developer
+      # console). POST /apk/upgrade/{package}, multipart `file` + `releaseNotes`,
+      # `Authorization: O-Bearer <key>`. Only works for an app already published on
+      # the store, and only one version can be under review at a time.
+      - name: Upload to PhonePe Appstore
+        env:
+          INDUS_API_KEY: ${{ secrets.INDUS_API_KEY }}
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${INDUS_API_KEY:-}" ]; then
+            echo "::error::INDUS_API_KEY secret is missing. Add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          APK=app/build/outputs/apk/release/app-release.apk
+          URL="https://developer-api.phonepeappstore.com/devtools/apk/upgrade/com.example.teramera"
+          NOTES="teramera ${TAG} - signed release build. Updates are delivered through the PhonePe Appstore."
+          HTTP_CODE=$(curl --silent --show-error --max-time 300 \
+            --output /tmp/indus-upload-response.txt \
+            --write-out "%{http_code}" \
+            --request POST "$URL" \
+            --header "Authorization: O-Bearer ${INDUS_API_KEY}" \
+            --form "file=@${APK};type=application/vnd.android.package-archive" \
+            --form-string "releaseNotes=${NOTES}")
+          echo "PhonePe Appstore upload -> HTTP ${HTTP_CODE}"
+          head -c 2000 /tmp/indus-upload-response.txt || true
+          echo
+          case "${HTTP_CODE}" in
+            2??) echo "Uploaded ${TAG} to the PhonePe Appstore for review." ;;
+            *)
+              echo "::error::PhonePe Appstore rejected the upload (HTTP ${HTTP_CODE}). If another version is already under review, cancel it in the Developer Console (Apps -> versions) and re-run."
+              exit 1
+              ;;
+          esac
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          set -e
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists — leaving its notes untouched."
+            exit 0
+          fi
+          NOTES=$(cat <<EOF
+          v${TAG} — signed release build, uploaded to the PhonePe Appstore.
+
+          Built on macos-latest and signed with the teramera release key. The signed APK is a
+          workflow artifact on this run and is submitted to the PhonePe Appstore Update API —
+          it is not attached here, because teramera is distributed through the store only.
+          After PhonePe approves it, bump STORE_VERSION_CODE/STORE_VERSION_NAME in
+          worker/wrangler.jsonc and redeploy the Worker so installed apps are offered it.
+          EOF
+          )
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${TAG}" \
+            --notes "${NOTES}"
+
+      # Known issue: the repo's CLOUDFLARE_API_TOKEN secret is rejected by Cloudflare
+      # (code 9109), so this step is expected to fail and the Worker is deployed
+      # manually with `wrangler deploy`. Everything before this step has already run.
       - name: Deploy Worker
         working-directory: worker
         env:
@@ -170,21 +233,3 @@ jobs:
             exit 1
           fi
           npx --yes wrangler deploy
-
-      - name: Create GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          NOTES=$(cat <<EOF
-          v${{ steps.tag.outputs.name }} — signed release build.
-
-          Built on macos-latest and signed with the teramera release key. The signed APK is a
-          workflow artifact on this run, for upload to the PhonePe Appstore — it is not attached
-          here, because teramera is distributed through the store only.
-          Existing apps detect the new version via \`/app/version\` and open the store listing.
-          EOF
-          )
-          gh release create "${{ steps.tag.outputs.name }}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "${{ steps.tag.outputs.name }}" \
-            --notes "${NOTES}"
