@@ -18,9 +18,12 @@ teramera is an expense-splitting app for friends — create groups, add expenses
   the Worker anonymises the profile, revokes every session and device token, and
   removes groups where the caller was the only member. Shared ledgers keep their
   amounts under a neutral "Deleted account" placeholder so other balances stay right.
+- **Distribution:** PhonePe Appstore only — <https://www.phonepeappstore.com/apps/finance/teramera/com.example.teramera/?page=details&id=com.example.teramera>.
+  The Worker serves no APK (the old `/teramera.apk` URL 302s to the listing),
+  `/app/version` returns `storeUrl`, and the app's update prompt opens that listing.
 - **Permissions:** `INTERNET` and `POST_NOTIFICATIONS` only (plus what Firebase adds).
-  `REQUEST_INSTALL_PACKAGES` is kept out with `tools:node="remove"` — the app must
-  never install an APK itself; updates open the download in the browser.
+  `REQUEST_INSTALL_PACKAGES` is kept out with `tools:node="remove"` — the app never
+  downloads or installs an APK; the store handles update and install.
 - The store listing must point at that URL; `docs/privacy.html` only forwards to it
   so the old GitHub Pages link does not rot.
 
@@ -37,14 +40,14 @@ opendesign/ Design system + hi-fi mockups (opendesign plugin)
 ## Features
 
 - Google Sign-In (only way in — v0.3.4 dropped phone OTP and email/password)
-- Groups with invite links (deep link joins after sign-in; landing page offers the APK)
+- Groups with invite links (deep link joins after sign-in; landing page links the PhonePe Appstore listing)
 - Add members by email (email invites via SMTP — Gmail app password works, no domain needed)
 - Expenses split **equal / exact / percent / shares**
 - **Multiple payers** per expense, each with their own amount
 - **Per-expense participants** — exclude anyone from a specific expense
 - Debt simplification: settle up with fewer payments
 - Activity feed, multi-currency amounts (paise-accurate), offline-first with sync
-- Update check: the app asks the server whether a newer build exists and opens its download in the browser (it never installs an APK itself — no `REQUEST_INSTALL_PACKAGES`)
+- Update check: the app asks the server whether a newer build exists and opens the **PhonePe Appstore listing** (it never downloads or installs an APK — no `REQUEST_INSTALL_PACKAGES`)
 
 ## Getting started
 
@@ -124,12 +127,13 @@ types, edits, settlements, activity, validation) and stops the server again. Pas
 | `GET /users/find?email=` | Find a user to add by email |
 | `POST /groups/:id/members` · `/join` · `/invite-email` | Membership & invites |
 | `POST/DELETE /devices` | FCM device-token registration |
-| `GET /` | Public download page (version + APK link) |
+| `GET /` | Public landing page (PhonePe Appstore button + QR) |
 | `GET /health` | Unauthenticated JSON health probe |
-| `GET /app/version` · `GET /teramera.apk` | Update check & APK download |
+| `GET /app/version` | Update check → `storeUrl` (legacy `apkUrl` also points at the store) |
+| `GET /teramera.apk` | Legacy direct-download URL → 302 to the PhonePe Appstore listing |
 | `GET /privacy` · `/privacy.html` | Public privacy policy (no auth) |
 | `DELETE /me` | Delete the signed-in account (anonymise, revoke sessions) |
-| `GET /invite/:groupId` | Invite landing page (deep link + APK fallback) |
+| `GET /invite/:groupId` | Invite landing page (deep link → store fallback) |
 
 All expense amounts are integers in **paise** (1 ₹ = 100).
 
@@ -143,6 +147,7 @@ then open `http://localhost:8289/opendesign/`.
 
 ## Status & notes
 
+- v0.6.20 — store-only updates: the app's Add/update prompts open the PhonePe Appstore listing; the Worker stops serving an APK (`/teramera.apk` 302s to the listing, `/app/version` returns `storeUrl`)
 - v0.6.19 — fix: on a "No group" Add expense the "Split between" chips ignored every tap — the draft normaliser treated the valid null group as missing and wiped the selection
 - v0.6.18 — `REQUEST_INSTALL_PACKAGES` removed (store review): updates now open in the browser; in-app account deletion (`DELETE /me` + profile menu) and an in-app privacy-policy link; v2+v3 APK signing
 - v0.6.17 — editing an expense uses the same three-step panel as adding one: several payers, all four split types with per-person values and delete; the prefill is lossless, so an untouched save sends no request; `PATCH /expenses/:id` takes `payments[]`
@@ -155,8 +160,13 @@ then open `http://localhost:8289/opendesign/`.
 
 ## Releases
 
+teramera is distributed **through the PhonePe Appstore only**:
+<https://www.phonepeappstore.com/apps/finance/teramera/com.example.teramera/?page=details&id=com.example.teramera>
+
 Published builds are **signed release APKs**, not debug builds, so an update
-installs cleanly over the previous one.
+installs cleanly over the previous one. The Worker does not host an APK; the app
+never downloads one. `/app/version` reports `storeUrl`, and the update prompt
+opens that listing.
 
 Signing material lives outside git:
 
@@ -170,17 +180,22 @@ CI reads the same key from repo secrets: `ANDROID_KEYSTORE_BASE64` (base64 of th
 
 Bump `versionCode`/`versionName` in `app/build.gradle.kts` and `worker/wrangler.jsonc`,
 commit, then `git tag v0.X.Y && git push origin v0.X.Y`. The `.github/workflows/release.yml`
-workflow builds and signs the APK, verifies the signature, copies it into
-`worker/public/teramera.apk`, deploys the Worker (if `CLOUDFLARE_API_TOKEN` /
-`CLOUDFLARE_ACCOUNT_ID` secrets are configured), and creates the GitHub release
-with `teramera.apk` + `teramera-release.apk` assets.
+workflow builds and signs the APK, verifies the signature, uploads it as a workflow
+artifact (for the store console), deploys the Worker (if `CLOUDFLARE_API_TOKEN` /
+`CLOUDFLARE_ACCOUNT_ID` secrets are configured), and creates a notes-only GitHub release.
+Upload the signed APK to the PhonePe Appstore console. Once PhonePe approves the build,
+bump `STORE_VERSION_CODE`/`STORE_VERSION_NAME` in `worker/wrangler.jsonc` to it and
+redeploy the Worker — `/app/version` advertises the *store-live* version (it never
+announces a build still in review), and that is what the in-app update prompt compares
+against. `APP_VERSION_CODE`/`APP_VERSION_NAME` stay the repo build identity (CI checks
+they match the APK). Never commit or serve the APK from the Worker.
 
 Local build: `./gradlew :app:assembleRelease` →
 `app/build/outputs/apk/release/app-release.apk`.
 
 Existing installs detect the new build via the Worker's `/app/version` endpoint
-on the next launch and offer a download; the browser handles the download and
-Android's own installer handles the install.
+on the next launch and open the PhonePe Appstore listing; the store handles the
+download and the install.
 
 ## License
 

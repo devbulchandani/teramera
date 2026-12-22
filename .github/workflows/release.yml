@@ -148,11 +148,15 @@ jobs:
           APKSIGNER=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | tail -1)
           "$APKSIGNER" verify --print-certs "$APK" || { echo "::error::release APK is not signed"; exit 1; }
 
-      - name: Ship APK into worker assets
-        run: |
-          mkdir -p worker/public
-          cp app/build/outputs/apk/release/app-release.apk worker/public/teramera.apk
-          ls -la worker/public/teramera.apk
+      # teramera ships through the PhonePe Appstore only. The Worker no longer
+      # serves an APK; the signed build is kept as an Actions artifact so it can
+      # be uploaded to the store console.
+      - name: Upload signed APK as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: teramera-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
 
       - name: Deploy Worker
         working-directory: worker
@@ -174,15 +178,13 @@ jobs:
           NOTES=$(cat <<EOF
           v${{ steps.tag.outputs.name }} — signed release build.
 
-          Built on macos-latest, signed with the teramera release key, and deployed via wrangler.
-          The Worker serves \`/teramera.apk\` from this build; existing apps detect it via \`/app/version\`.
+          Built on macos-latest and signed with the teramera release key. The signed APK is a
+          workflow artifact on this run, for upload to the PhonePe Appstore — it is not attached
+          here, because teramera is distributed through the store only.
+          Existing apps detect the new version via \`/app/version\` and open the store listing.
           EOF
           )
-          # Same bytes under two names: `teramera.apk` (what the Worker serves)
-          # and `teramera-release.apk` (the artifact, clearly labelled).
           gh release create "${{ steps.tag.outputs.name }}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "${{ steps.tag.outputs.name }}" \
-            --notes "${NOTES}" \
-            worker/public/teramera.apk#teramera.apk \
-            app/build/outputs/apk/release/app-release.apk#teramera-release.apk
+            --notes "${NOTES}"
