@@ -175,13 +175,19 @@ jobs:
           APK=app/build/outputs/apk/release/app-release.apk
           URL="https://developer-api.phonepeappstore.com/devtools/apk/upgrade/com.example.teramera"
           NOTES="teramera ${TAG} - signed release build. Updates are delivered through the PhonePe Appstore."
+          # Must match PhonePe's own script (PhonePe/Indus-Flows): top-level
+          # Content-Type: multipart/form-data with an UNTYPED file part. Adding
+          # `;type=application/vnd.android.package-archive` to the file part made the
+          # API answer HTTP 500 {"message":"Not able to upload package... -E510"}
+          # (diagnosed 2026-12-22); the plain form returned 200 "apk uploaded successfully".
           HTTP_CODE=$(curl --silent --show-error --max-time 300 \
             --output /tmp/indus-upload-response.txt \
             --write-out "%{http_code}" \
             --request POST "$URL" \
             --header "Authorization: O-Bearer ${INDUS_API_KEY}" \
-            --form "file=@${APK};type=application/vnd.android.package-archive" \
-            --form-string "releaseNotes=${NOTES}")
+            --header "Content-Type: multipart/form-data" \
+            --form "file=@${APK}" \
+            --form "releaseNotes=${NOTES}")
           echo "PhonePe Appstore upload -> HTTP ${HTTP_CODE}"
           head -c 2000 /tmp/indus-upload-response.txt || true
           echo
