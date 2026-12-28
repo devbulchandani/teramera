@@ -6,7 +6,7 @@ teramera is an expense-splitting app for friends — create groups, add expenses
 
 - **Android app**: Kotlin + Jetpack Compose (Material 3), offline-first with Room
 - **Backend**: Cloudflare Worker (TypeScript/Hono) + Cloudflare D1 database
-- **Auth**: Google Sign-In only (v0.3.4)
+- **Auth**: Google Sign-In or email + password (better-auth on the Worker)
 
 ## Privacy
 
@@ -39,7 +39,7 @@ opendesign/ Design system + hi-fi mockups (opendesign plugin)
 
 ## Features
 
-- Google Sign-In (only way in — v0.3.4 dropped phone OTP and email/password)
+- Sign in with Google or email + password — both work; email/password needs no Google account or Play Services
 - Groups with invite links (deep link joins after sign-in; landing page links the PhonePe Appstore listing)
 - Add members by email (email invites via SMTP — Gmail app password works, no domain needed)
 - Expenses split **equal / exact / percent / shares**
@@ -53,7 +53,7 @@ opendesign/ Design system + hi-fi mockups (opendesign plugin)
 
 ### Android app
 
-The Google OAuth **web client ID** must be available to the build. It is read in this priority order:
+The Google OAuth **web client ID** is needed for the "Continue with Google" button (email/password works without it). It is read in this priority order:
 
 1. **User-level** `~/.gradle/gradle.properties` (recommended — survives Android Studio regenerating `local.properties`):
    ```bash
@@ -87,15 +87,23 @@ npx wrangler login
 npx wrangler d1 create teramera
 npx wrangler d1 execute teramera --remote --file schema.sql
 
+# existing/remote database: add the better-auth tables + migrate legacy Google-era users
+npx wrangler d1 execute teramera --remote --file=migrations/20261228_better_auth.sql
+
 # secrets
-npx wrangler secret put JWT_SECRET          # random 32+ byte hex
-npx wrangler secret put GOOGLE_CLIENT_ID    # OAuth web client ID
+npx wrangler secret put BETTER_AUTH_SECRET   # 32+ random chars, e.g. openssl rand -base64 32
+npx wrangler secret put GOOGLE_CLIENT_SECRET # OAuth *web* client secret (same project as the web client ID)
 npx wrangler secret put SMTP_USER           # gmail address
 npx wrangler secret put SMTP_PASS           # gmail app password
 
 # deploy
 npx wrangler deploy
 ```
+
+`BETTER_AUTH_URL` and `GOOGLE_WEB_CLIENT_ID` are non-secret Worker vars in
+`worker/wrangler.jsonc` (the web client ID is also compiled into the APK). The
+Worker runs with `nodejs_compat` and keeps its better-auth tables separate from
+the app's `users` profile table.
 
 API runs at `https://teramera-api.<your-subdomain>.workers.dev`.
 
@@ -107,18 +115,21 @@ cd backend && mvn test               # Spring Boot reference tests
 cd worker && python3 smoke.py        # API end-to-end on a throwaway local D1
 ```
 
-`smoke.py` wipes `worker/.wrangler/state`, applies `schema.sql`, seeds a few users,
-starts `wrangler dev` on :8787, exercises every endpoint (multi-payer, all four split
-types, edits, settlements, activity, validation) and stops the server again. Pass
-`--reuse` to point it at a server you already have running.
+`smoke.py` wipes `worker/.wrangler/state`, applies `schema.sql`, creates real
+better-auth users through `/api/auth/sign-up/email` and `/api/auth/sign-in/email`,
+starts `wrangler dev` on :8787, exercises auth and every ledger endpoint
+(multi-payer, all four split types, edits, settlements, activity, validation) and
+stops the server again. Pass `--reuse` to point it at a server you already have running.
 
 ## API overview
 
 | Endpoint | Description |
 |---|---|
-| `POST /auth/google` | Sign in with a Google ID token |
-| `POST /auth/refresh` | Rotate access token via refresh token |
-| `POST /auth/logout` | Revoke a refresh token |
+| `POST /api/auth/sign-up/email` | Create an email/password account (auto-signs in) |
+| `POST /api/auth/sign-in/email` | Sign in with email + password |
+| `POST /api/auth/sign-in/social` | Sign in with a Google ID token (`idToken.token`) |
+| `POST /api/auth/sign-out` | Revoke the current bearer session |
+| `/api/auth/*` | Other better-auth endpoints (handled by `auth.handler`) |
 | `GET /me` · `PATCH /me` | Profile |
 | `GET/POST /groups` · `GET /groups/:id/detail` | Groups with balances & simplified debts |
 | `POST /expenses` | Create expense — `payments[]` for multi-payer, `participantIds[]` for per-expense members |
@@ -137,6 +148,10 @@ types, edits, settlements, activity, validation) and stops the server again. Pas
 
 All expense amounts are integers in **paise** (1 ₹ = 100).
 
+All app endpoints except the public pages require `Authorization: Bearer <session-token>`.
+The mobile app obtains that token from better-auth's `set-auth-token` response header
+(falling back to the JSON `token` field) — the same shape for Google and email/password.
+
 ## Design
 
 The teramera design system (warm cream surfaces, teal `#00848B` + violet `#825EA9`
@@ -147,6 +162,7 @@ then open `http://localhost:8289/opendesign/`.
 
 ## Status & notes
 
+- v0.6.21 — authentication moved to better-auth on the Worker: Google ID-token sign-in plus email + password (any Android device, no verification needed); legacy Google-era accounts migrated with their existing ids/ledgers
 - v0.6.20 — store-only updates: the app's Add/update prompts open the PhonePe Appstore listing; the Worker stops serving an APK (`/teramera.apk` 302s to the listing, `/app/version` returns `storeUrl`)
 - v0.6.19 — fix: on a "No group" Add expense the "Split between" chips ignored every tap — the draft normaliser treated the valid null group as missing and wiped the selection
 - v0.6.18 — `REQUEST_INSTALL_PACKAGES` removed (store review): updates now open in the browser; in-app account deletion (`DELETE /me` + profile menu) and an in-app privacy-policy link; v2+v3 APK signing

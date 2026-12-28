@@ -10,8 +10,7 @@ class SessionStateTest {
         hasTokens: Boolean = true,
         userId: String = "user-a",
         reason: SignedOutReason? = null,
-        delayed: Boolean = false,
-    ) = SessionFacts(restoring, hasTokens, userId, reason, delayed)
+    ) = SessionFacts(restoring, hasTokens, userId, reason)
 
     @Test
     fun `restoring wins until storage emits`() {
@@ -21,14 +20,6 @@ class SessionStateTest {
     @Test
     fun `tokens mean signed in`() {
         assertEquals(SessionState.SignedIn("user-a"), facts().toState())
-    }
-
-    @Test
-    fun `a delayed refresh stays signed in`() {
-        assertEquals(
-            SessionState.SignedIn("user-a", refreshDelayed = true),
-            facts(delayed = true).toState(),
-        )
     }
 
     @Test
@@ -48,7 +39,7 @@ class SessionStateTest {
     }
 
     @Test
-    fun `a rejected refresh is remembered as expired`() {
+    fun `a rejected bearer token is remembered as expired`() {
         assertEquals(
             SessionState.SignedOut(SignedOutReason.Expired),
             facts(hasTokens = false, reason = SignedOutReason.Expired).toState(),

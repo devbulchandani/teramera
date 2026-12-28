@@ -5,79 +5,34 @@ import okhttp3.Authenticator
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.Route
-import retrofit2.HttpException
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * On 401, rotates the refresh token against the backend and retries once.
- * Synchronized so concurrent 401s share one rotation.
+ * better-auth owns the single bearer session token. There is no refresh-token
+ * rotation any more: a 401 from an app API means the session is no longer
+ * valid, so persist SignedOut(Expired) and let the UI return to LoginScreen.
  *
- * The refresh call itself is made through [AuthApi], which is built on a
- * separate OkHttp client with no authenticator. Wiring refresh onto the same
- * client recursed forever whenever the refresh token was rejected.
+ * Never handles `/api/auth` endpoints (wrong-password/invalid-token responses there
+ * must not wipe an existing session) and never retries the request.
  */
 @Singleton
 class TokenAuthenticator @Inject constructor(
     private val tokenStore: TokenAccess,
-    private val authApiProvider: dagger.Lazy<AuthApi>,
 ) : Authenticator {
 
-    private val lock = Any()
-
     override fun authenticate(route: Route?, response: Response): Request? {
-        // Never try to refresh an auth call: a 401 from /auth/refresh means the
-        // refresh token itself is dead, not that an access token expired.
-        if (response.request.url.encodedPath.startsWith("/auth/")) return null
-        if (responseCount(response) >= 2) return null // already retried once
+        if (response.request.url.encodedPath.startsWith("/api/auth/")) return null
+        if (responseCount(response) > 1) return null
+        val header = response.request.header("Authorization") ?: return null
+        if (!header.startsWith("Bearer ")) return null
+        val requestToken = header.removePrefix("Bearer ")
 
-        synchronized(lock) {
-            val tokens = runBlocking { tokenStore.current() } ?: return null
-            // another thread may have refreshed while we waited on the lock
-            val requestToken = response.request.header("Authorization")?.removePrefix("Bearer ")
-            if (requestToken != null && requestToken != tokens.accessToken) {
-                return response.request.newBuilder()
-                    .header("Authorization", "Bearer ${tokens.accessToken}")
-                    .build()
-            }
-
-            val outcome = runBlocking {
-                runCatching { authApiProvider.get().refresh(AuthRefreshRequestDto(tokens.refreshToken)) }
-            }
-            val refreshed = outcome.getOrNull()
-            if (refreshed == null) {
-                // Only an explicit rejection means the session is dead. A timeout,
-                // DNS failure or 5xx must not sign the user out — they may be offline.
-                val error = outcome.exceptionOrNull()
-                if (error is HttpException && (error.code() == 401 || error.code() == 400)) {
-                    // Definitive rejection: persist Expired so the UI explains it.
-                    runBlocking { tokenStore.reject() }
-                } else {
-                    // Transient: keep the session and retry on the next request.
-                    tokenStore.markRefreshDelayed()
-                }
-                return null
-            }
-
-            val saved = runBlocking {
-                runCatching {
-                    tokenStore.saveTokens(
-                        AuthTokens(refreshed.accessToken, refreshed.refreshToken, refreshed.userId),
-                    )
-                }.isSuccess
-            }
-            // Without a durable save the retry would use a token the next request
-            // cannot see. Fail closed; the server grace window protects the session.
-            if (!saved) {
-                tokenStore.markRefreshDelayed()
-                return null
-            }
-            tokenStore.clearRefreshDelayed()
-
-            return response.request.newBuilder()
-                .header("Authorization", "Bearer ${refreshed.accessToken}")
-                .build()
-        }
+        val current = runBlocking { tokenStore.current() } ?: return null
+        // If another request already replaced the session, leave the new one alone.
+        if (requestToken != current.accessToken) return null
+        runBlocking { tokenStore.reject() }
+        return null
     }
 
     private fun responseCount(response: Response): Int {

@@ -2,14 +2,19 @@ package com.example.teramera.core.auth
 
 import com.example.teramera.core.network.AuthApi
 import com.example.teramera.core.network.AuthTokens
-import com.example.teramera.core.network.GoogleLoginRequestDto
+import com.example.teramera.core.network.BetterAuthSessionDto
+import com.example.teramera.core.network.GoogleIdTokenDto
 import com.example.teramera.core.network.LedgerApi
-import com.example.teramera.core.network.LogoutRequestDto
+import com.example.teramera.core.network.SignInEmailRequestDto
+import com.example.teramera.core.network.SignUpEmailRequestDto
+import com.example.teramera.core.network.SocialSignInRequestDto
 import com.example.teramera.core.network.TokenStore
 import com.example.teramera.core.network.userMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import retrofit2.HttpException
+import org.json.JSONObject
+import retrofit2.Response
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -25,45 +30,87 @@ class AuthRepository @Inject constructor(
     /** The explicit session state machine; screens render this, not booleans. */
     val session: Flow<SessionState> = tokenStore.session
 
+    /**
+     * Native Google ID token -> better-auth `/sign-in/social`.
+     * better-auth returns a session token directly (no OAuth redirect) and
+     * links to an existing account with the same verified email.
+     */
     suspend fun googleLogin(idToken: String, avatarUrl: String? = null): Result<Unit> =
-        try {
-            val tokens = authApi.googleLogin(GoogleLoginRequestDto(idToken))
+        authenticate(avatarUrl = avatarUrl) {
+            authApi.signInWithGoogle(
+                SocialSignInRequestDto(idToken = GoogleIdTokenDto(idToken)),
+            )
+        }
+
+    suspend fun signIn(email: String, password: String): Result<Unit> =
+        authenticate {
+            authApi.signIn(SignInEmailRequestDto(email.trim(), password))
+        }
+
+    suspend fun signUp(name: String, email: String, password: String): Result<Unit> =
+        authenticate {
+            authApi.signUp(SignUpEmailRequestDto(name.trim(), email.trim(), password))
+        }
+
+    private suspend fun authenticate(
+        avatarUrl: String? = null,
+        request: suspend () -> Response<BetterAuthSessionDto>,
+    ): Result<Unit> {
+        return try {
+            val response = request()
+            if (!response.isSuccessful) return Result.failure(response.toAuthFailure())
+            val body = response.body()
+                ?: throw AuthFailure(serverMessage = "The server returned an empty response.")
+            // Header is the signed bearer token set by better-auth's bearer plugin;
+            // the JSON `token` is the raw session token and is confirmed to work too.
+            val token = response.headers()["set-auth-token"]?.takeIf { it.isNotBlank() }
+                ?: body.token?.takeIf { it.isNotBlank() }
+                ?: throw AuthFailure(serverMessage = "The server did not return a session.")
+            val userId = body.user.id.takeIf { it.isNotBlank() }
+                ?: throw AuthFailure(serverMessage = "The server did not return a user.")
+
             // Signing in as someone else must not surface the previous account's
             // cached balances/groups/activity while the first sync is in flight.
             dao.clearAccountData()
             spendStore.clear()
             tokenStore.save(
-                AuthTokens(tokens.accessToken, tokens.refreshToken, tokens.userId),
-                avatarUrl = avatarUrl,
+                AuthTokens(accessToken = token, userId = userId),
+                avatarUrl = body.user.image?.takeIf { it.isNotBlank() } ?: avatarUrl,
                 clearAvatar = true,
             )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Result.failure(loginFailure(e))
+            Result.failure(e.toAuthFailure())
         }
+    }
 
-    /**
-     * Every failure mode becomes a user-readable [Result.failure] — offline,
-     * timeout and TLS errors used to escape and crash the sign-in coroutine.
-     */
-    private fun loginFailure(error: Throwable): Exception {
-        val message = when (error) {
-            is HttpException -> runCatching {
-                error.response()?.errorBody()?.string()?.let { body ->
-                    org.json.JSONObject(body).optString("message").takeIf { it.isNotBlank() }
+    private fun Throwable.toAuthFailure(): Throwable = when (this) {
+        is AuthFailure -> this
+        is IOException -> AuthFailure(network = true)
+        else -> AuthFailure(serverMessage = message?.takeIf { it.isNotBlank() })
+    }
+
+    private fun Response<*>.toAuthFailure(): AuthFailure {
+        val raw = runCatching { errorBody()?.string() }.getOrNull()
+        var code: String? = null
+        var message: String? = null
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                JSONObject(raw).let { body ->
+                    code = body.optString("code").takeIf { it.isNotBlank() }
+                    message = body.optString("message").takeIf { it.isNotBlank() }
                 }
-            }.getOrNull() ?: "Sign-in failed"
-            else -> error.userMessage("Sign-in failed")
+            }
         }
-        return Exception(message)
+        return AuthFailure(code = code, serverMessage = message, httpStatus = code())
     }
 
     suspend fun logout() {
-        // best effort: revoke the refresh token server-side, then wipe local caches
+        // Best effort: revoke the better-auth session server-side, then wipe local caches.
         tokenStore.current()?.let { tokens ->
-            runCatching { authApi.logout(LogoutRequestDto(tokens.refreshToken)) }
+            runCatching { authApi.signOut("Bearer ${tokens.accessToken}") }
         }
         tokenStore.clear()
         spendStore.clear()
@@ -73,11 +120,9 @@ class AuthRepository @Inject constructor(
     /**
      * Deletes the account on the server, then wipes every local trace.
      *
-     * The server anonymises the profile and revokes all sessions (see DELETE /me);
-     * clearing the token store flips [session] to SignedOut, so the UI returns to
-     * the login screen without any navigation wiring. A failure leaves the user
-     * signed in and their data untouched — nothing local is cleared until the
-     * server has confirmed.
+     * The server anonymises the profile and deletes better-auth sessions,
+     * linked accounts and the user row (see DELETE /me); clearing the token
+     * store flips [session] to SignedOut. A failure leaves everything untouched.
      */
     suspend fun deleteAccount(): Result<Unit> = try {
         ledgerApi.deleteMe()
