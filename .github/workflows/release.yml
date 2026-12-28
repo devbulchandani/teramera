@@ -16,7 +16,10 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-latest    # matches the dev machine; AGP 9 + JDK 17 + Android SDK 37
+    # The release build/sign/upload steps are platform-neutral. macOS runners
+    # have been repeatedly capacity-cancelled in queue, so build on Ubuntu with
+    # the Android SDK components installed explicitly.
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -46,7 +49,7 @@ jobs:
       - name: Setup Android SDK (compileSdk 37)
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools'
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
 
       # Caches ~/.gradle between runs; saves ~1-2 min on subsequent releases.
       - name: Gradle cache
@@ -212,7 +215,7 @@ jobs:
           NOTES=$(cat <<EOF
           v${TAG} — signed release build, uploaded to the PhonePe Appstore.
 
-          Built on macos-latest and signed with the teramera release key. The signed APK is a
+          Built on ubuntu-latest and signed with the teramera release key. The signed APK is a
           workflow artifact on this run and is submitted to the PhonePe Appstore Update API —
           it is not attached here, because teramera is distributed through the store only.
           After PhonePe approves it, bump STORE_VERSION_CODE/STORE_VERSION_NAME in
