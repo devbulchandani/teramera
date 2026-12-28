@@ -13,8 +13,6 @@ import com.example.teramera.core.auth.SessionState
 import com.example.teramera.core.auth.SignedOutReason
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -24,7 +22,16 @@ import javax.inject.Singleton
 
 private val Context.tokenDataStore: DataStore<Preferences> by preferencesDataStore(name = "auth")
 
-data class AuthTokens(val accessToken: String, val refreshToken: String, val userId: String)
+/**
+ * The one bearer token issued by better-auth for this device.
+ *
+ * [accessToken] keeps its historical name so an install upgrading from the old
+ * HS256 access/refresh flow still reads its old access token, sends it once,
+ * gets a 401 from the new Worker, and lands on SignedOut(Expired) instead of
+ * silently losing its "session expired" explanation. New values are better-auth
+ * session tokens, sent verbatim as `Authorization: Bearer <token>`.
+ */
+data class AuthTokens(val accessToken: String, val userId: String)
 
 data class SpendStats(val totalSpentMinor: Long, val expenseCount: Int)
 
@@ -32,7 +39,7 @@ data class SpendStats(val totalSpentMinor: Long, val expenseCount: Int)
 class TokenStore @Inject constructor(@ApplicationContext private val context: Context) : TokenAccess {
 
     private val accessKey = stringPreferencesKey("access_token")
-    private val refreshKey = stringPreferencesKey("refresh_token")
+    private val legacyRefreshKey = stringPreferencesKey("refresh_token")
     private val userIdKey = stringPreferencesKey("user_id")
     private val avatarKey = stringPreferencesKey("avatar_url")
     private val totalSpentKey = longPreferencesKey("total_spent_minor")
@@ -44,7 +51,6 @@ class TokenStore @Inject constructor(@ApplicationContext private val context: Co
     // mirror keeps them off DataStore (and off runBlocking) on the hot path.
     @Volatile private var cachedTokens: AuthTokens? = null
     @Volatile private var cachePrimed = false
-    private val refreshDelayed = MutableStateFlow(false)
 
     /** Single reader for persisted tokens; also keeps the interceptor cache warm. */
     private val cachedPrefs: Flow<Preferences> = context.tokenDataStore.data.onEach { prefs ->
@@ -55,17 +61,16 @@ class TokenStore @Inject constructor(@ApplicationContext private val context: Co
     val tokens: Flow<AuthTokens?> = cachedPrefs.map(::tokensOf)
 
     override val session: Flow<SessionState> =
-        combine(cachedPrefs, refreshDelayed) { prefs, delayed ->
+        cachedPrefs.map { prefs ->
             SessionFacts(
                 restoring = false,
                 hasTokens = tokensOf(prefs) != null,
                 userId = prefs[userIdKey] ?: "",
                 signedOutReason = prefs[signedOutReasonKey]?.toSignedOutReason(),
-                refreshDelayed = delayed,
             ).toState()
         }.onStart { emit(SessionState.Restoring) }
 
-    /** Profile picture URL from the Google account, when the provider returns one. */
+    /** Profile picture URL from Google (or another provider), when there is one. */
     val avatarUrl: Flow<String?> = context.tokenDataStore.data.map { it[avatarKey] }
 
     /** Lifetime spend summary from `/me`, used on the home hero. */
@@ -89,8 +94,8 @@ class TokenStore @Inject constructor(@ApplicationContext private val context: Co
     }
 
     /**
-     * [clearAvatar] is only true on a fresh sign-in: a token refresh must not
-     * erase the profile picture that is already stored.
+     * [clearAvatar] is only true on a fresh sign-in, so a previously stored
+     * Google picture cannot leak into another account's session.
      */
     suspend fun save(
         tokens: AuthTokens,
@@ -99,8 +104,8 @@ class TokenStore @Inject constructor(@ApplicationContext private val context: Co
     ) {
         context.tokenDataStore.edit { prefs ->
             prefs[accessKey] = tokens.accessToken
-            prefs[refreshKey] = tokens.refreshToken
             prefs[userIdKey] = tokens.userId
+            prefs.remove(legacyRefreshKey)
             when {
                 !avatarUrl.isNullOrBlank() -> prefs[avatarKey] = avatarUrl
                 clearAvatar -> prefs.remove(avatarKey)
@@ -113,18 +118,15 @@ class TokenStore @Inject constructor(@ApplicationContext private val context: Co
             prefs.remove(signedOutReasonKey)
         }
         // Publish immediately so the next request cannot race the DataStore
-        // collector and go out with the previous (now rotated) access token.
+        // collector and go out with the previous account's token.
         cachedTokens = tokens
         cachePrimed = true
-        refreshDelayed.value = false
     }
-
-    override suspend fun saveTokens(tokens: AuthTokens) = save(tokens)
 
     /** Explicit sign-out: remember why so the next launch can explain it. */
     override suspend fun clear() = clearWithReason(SignedOutReason.Manual)
 
-    /** The server rejected the refresh token: remember the reason across restarts. */
+    /** The backend rejected the bearer token: remember the reason across restarts. */
     override suspend fun reject() = clearWithReason(SignedOutReason.Expired)
 
     private suspend fun clearWithReason(reason: SignedOutReason) {
@@ -134,15 +136,6 @@ class TokenStore @Inject constructor(@ApplicationContext private val context: Co
         }
         cachedTokens = null
         cachePrimed = true
-        refreshDelayed.value = false
-    }
-
-    override fun markRefreshDelayed() {
-        refreshDelayed.value = true
-    }
-
-    override fun clearRefreshDelayed() {
-        refreshDelayed.value = false
     }
 
     /** Non-suspending snapshot for OkHttp interceptors. */
@@ -156,9 +149,8 @@ class TokenStore @Inject constructor(@ApplicationContext private val context: Co
     }
 
     private fun tokensOf(prefs: Preferences): AuthTokens? {
-        val access = prefs[accessKey] ?: return null
-        val refresh = prefs[refreshKey] ?: return null
-        return AuthTokens(access, refresh, prefs[userIdKey] ?: "")
+        val access = prefs[accessKey]?.takeIf { it.isNotBlank() } ?: return null
+        return AuthTokens(access, prefs[userIdKey] ?: "")
     }
 }
 

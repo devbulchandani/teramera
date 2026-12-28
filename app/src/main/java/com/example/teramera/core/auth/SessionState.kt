@@ -8,7 +8,7 @@ enum class SignedOutReason {
     /** The user explicitly signed out. */
     Manual,
 
-    /** The backend rejected the refresh token; the user must sign in again. */
+    /** The backend rejected the bearer session token; the user must sign in again. */
     Expired,
 }
 
@@ -16,16 +16,15 @@ enum class SignedOutReason {
  * Explicit session state machine.
  *
  * ```
- * Restoring ──> SignedIn ──> SignedOut(Expired)              refresh rejected
+ * Restoring ──> SignedIn ──> SignedOut(Expired)   bearer rejected with 401
  *     │            │
- *     └────────────┴───────> SignedOut(Manual)               explicit sign-out
- *                  └───────> SignedIn(refreshDelayed = true)  transient refresh failure
+ *     └────────────┴───────> SignedOut(Manual)    explicit sign-out
+ *                  └───────> SignedOut(Never)     no saved session
  * ```
  *
  * Persisted facts are the source of truth: [SessionFacts.toState] is the only
- * place they are combined. Screens render this state exhaustively instead of
- * reading independent booleans (`isLoggedIn`, `sessionExpired`, …), which used
- * to allow transient or impossible combinations.
+ * place they are combined. better-auth now owns the single bearer session
+ * token; there is no client refresh-token rotation.
  */
 sealed interface SessionState {
     /** DataStore has not emitted yet. */
@@ -33,14 +32,7 @@ sealed interface SessionState {
 
     data class SignedOut(val reason: SignedOutReason) : SessionState
 
-    data class SignedIn(
-        val userId: String,
-        /**
-         * A refresh failed transiently (offline, timeout, 5xx). The session is
-         * still valid and the next request retries; do not sign the user out.
-         */
-        val refreshDelayed: Boolean = false,
-    ) : SessionState
+    data class SignedIn(val userId: String) : SessionState
 }
 
 /** Everything the session state is derived from. */
@@ -49,11 +41,10 @@ data class SessionFacts(
     val hasTokens: Boolean,
     val userId: String,
     val signedOutReason: SignedOutReason?,
-    val refreshDelayed: Boolean,
 ) {
     fun toState(): SessionState = when {
         restoring -> SessionState.Restoring
-        hasTokens -> SessionState.SignedIn(userId, refreshDelayed)
+        hasTokens -> SessionState.SignedIn(userId)
         else -> SessionState.SignedOut(signedOutReason ?: SignedOutReason.Never)
     }
 }

@@ -2,8 +2,6 @@ package com.example.teramera.core.network
 
 import com.example.teramera.core.auth.SessionState
 import com.example.teramera.core.auth.SignedOutReason
-import com.squareup.moshi.Moshi
-import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,8 +9,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Test
-import retrofit2.Retrofit
-import retrofit2.converter.moshi.MoshiConverterFactory
 import java.net.InetSocketAddress
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,7 +18,6 @@ class TokenAuthenticatorTest {
     private class FakeTokenAccess(initial: AuthTokens?) : TokenAccess {
         @Volatile var tokens: AuthTokens? = initial
         val clears = AtomicInteger()
-        val saves = AtomicInteger()
         val rejects = AtomicInteger()
         private val state = MutableStateFlow<SessionState>(
             initial?.let { SessionState.SignedIn(it.userId) }
@@ -32,12 +27,6 @@ class TokenAuthenticatorTest {
         val currentSession: SessionState get() = state.value
 
         override suspend fun current(): AuthTokens? = tokens
-
-        override suspend fun saveTokens(tokens: AuthTokens) {
-            this.tokens = tokens
-            state.value = SessionState.SignedIn(tokens.userId)
-            saves.incrementAndGet()
-        }
 
         override suspend fun clear() {
             tokens = null
@@ -49,16 +38,6 @@ class TokenAuthenticatorTest {
             tokens = null
             state.value = SessionState.SignedOut(SignedOutReason.Expired)
             rejects.incrementAndGet()
-        }
-
-        override fun markRefreshDelayed() {
-            state.value = (state.value as? SessionState.SignedIn)
-                ?.copy(refreshDelayed = true) ?: state.value
-        }
-
-        override fun clearRefreshDelayed() {
-            state.value = (state.value as? SessionState.SignedIn)
-                ?.copy(refreshDelayed = false) ?: state.value
         }
     }
 
@@ -86,96 +65,65 @@ class TokenAuthenticatorTest {
         fun stop() = server.stop(0)
     }
 
-    private fun lazyOf(provider: () -> AuthApi): dagger.Lazy<AuthApi> =
-        object : dagger.Lazy<AuthApi> {
-            override fun get(): AuthApi = provider()
-        }
-
-    private fun authApi(client: OkHttpClient, baseUrl: String): AuthApi = Retrofit.Builder()
-        .baseUrl(baseUrl)
-        .client(client)
-        .addConverterFactory(
-            MoshiConverterFactory.create(
-                Moshi.Builder().add(KotlinJsonAdapterFactory()).build(),
-            ),
-        )
-        .build()
-        .create(AuthApi::class.java)
-
     @Test
-    fun `rejected refresh clears the session once and never recurses`() {
-        val store = FakeTokenAccess(AuthTokens("old-access", "old-refresh", "user-a"))
+    fun `401 clears the session once and never retries or refreshes`() {
+        val store = FakeTokenAccess(AuthTokens("session-token", "user-a"))
         val server = TestServer { _, _ -> 401 to "{\"message\":\"unauthorized\"}" }
         try {
-            val api = authApi(OkHttpClient(), server.baseUrl)
-            val authenticator = TokenAuthenticator(store, lazyOf { api })
-            val main = OkHttpClient.Builder().authenticator(authenticator).build()
-
-            main.newCall(Request.Builder().url(server.baseUrl + "groups").build())
-                .execute()
-                .use { assertEquals(401, it.code) }
-
-            // original request + exactly one refresh attempt; the old bug looped forever
-            assertEquals(2, server.requests.get())
-            assertEquals(1, store.rejects.get())
-            assertEquals(
-                SessionState.SignedOut(SignedOutReason.Expired),
-                store.currentSession,
-            )
-        } finally {
-            server.stop()
-        }
-    }
-
-    @Test
-    fun `auth path guard stops recursion even if refresh shares the client`() {
-        val store = FakeTokenAccess(AuthTokens("old-access", "old-refresh", "user-a"))
-        val server = TestServer { _, _ -> 401 to "{\"message\":\"unauthorized\"}" }
-        try {
-            var api: AuthApi? = null
-            val authenticator = TokenAuthenticator(store, lazyOf { api!! })
-            val main = OkHttpClient.Builder().authenticator(authenticator).build()
-            // Deliberately wire refresh onto the same client to prove the /auth guard.
-            api = authApi(main, server.baseUrl)
-
-            main.newCall(Request.Builder().url(server.baseUrl + "groups").build())
-                .execute()
-                .use { assertEquals(401, it.code) }
-
-            assertEquals(2, server.requests.get())
-            assertEquals(1, store.rejects.get())
-        } finally {
-            server.stop()
-        }
-    }
-
-    @Test
-    fun `successful refresh persists tokens and retries with the new access token`() {
-        val store = FakeTokenAccess(AuthTokens("old-access", "old-refresh", "user-a"))
-        val server = TestServer { path, auth ->
-            when {
-                path == "/auth/refresh" -> 200 to
-                    "{\"accessToken\":\"new-access\",\"refreshToken\":\"new-refresh\",\"userId\":\"user-a\"}"
-                auth == "Bearer new-access" -> 200 to "{}"
-                else -> 401 to "{}"
-            }
-        }
-        try {
-            val api = authApi(OkHttpClient(), server.baseUrl)
-            val authenticator = TokenAuthenticator(store, lazyOf { api })
+            val authenticator = TokenAuthenticator(store)
             val main = OkHttpClient.Builder().authenticator(authenticator).build()
 
             main.newCall(
                 Request.Builder()
                     .url(server.baseUrl + "groups")
-                    .header("Authorization", "Bearer old-access")
+                    .header("Authorization", "Bearer session-token")
                     .build(),
-            ).execute().use { assertEquals(200, it.code) }
+            ).execute().use { assertEquals(401, it.code) }
 
-            assertEquals("new-access", store.tokens?.accessToken)
-            assertEquals("new-refresh", store.tokens?.refreshToken)
-            assertEquals(1, store.saves.get())
+            // No refresh request and no retry: exactly the one original request.
+            assertEquals(1, server.requests.get())
+            assertEquals(1, store.rejects.get())
             assertEquals(0, store.clears.get())
+            assertEquals(SessionState.SignedOut(SignedOutReason.Expired), store.currentSession)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `a second 401 after the session was cleared does not reject again`() {
+        val store = FakeTokenAccess(AuthTokens("session-token", "user-a"))
+        val server = TestServer { _, _ -> 401 to "{}" }
+        try {
+            val main = OkHttpClient.Builder().authenticator(TokenAuthenticator(store)).build()
+            repeat(2) {
+                main.newCall(
+                    Request.Builder()
+                        .url(server.baseUrl + "groups")
+                        .header("Authorization", "Bearer session-token")
+                        .build(),
+                ).execute().close()
+            }
+            assertEquals(1, store.rejects.get())
+            assertEquals(2, server.requests.get())
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `401 from an auth endpoint leaves the session alone`() {
+        val store = FakeTokenAccess(AuthTokens("session-token", "user-a"))
+        val server = TestServer { _, _ -> 401 to "{\"code\":\"INVALID_EMAIL_OR_PASSWORD\"}" }
+        try {
+            val main = OkHttpClient.Builder().authenticator(TokenAuthenticator(store)).build()
+            main.newCall(
+                Request.Builder()
+                    .url(server.baseUrl + "api/auth/sign-in/email")
+                    .header("Authorization", "Bearer session-token")
+                    .build(),
+            ).execute().close()
+
             assertEquals(0, store.rejects.get())
             assertEquals(SessionState.SignedIn("user-a"), store.currentSession)
         } finally {
@@ -184,30 +132,37 @@ class TokenAuthenticatorTest {
     }
 
     @Test
-    fun `transient refresh failure keeps the session`() {
-        val store = FakeTokenAccess(AuthTokens("old-access", "old-refresh", "user-a"))
-        val server = TestServer { path, _ ->
-            if (path == "/auth/refresh") 503 to "{}" else 401 to "{}"
-        }
+    fun `401 for a request without a bearer header leaves the session alone`() {
+        val store = FakeTokenAccess(AuthTokens("session-token", "user-a"))
+        val server = TestServer { _, _ -> 401 to "{}" }
         try {
-            val api = authApi(OkHttpClient(), server.baseUrl)
-            val authenticator = TokenAuthenticator(store, lazyOf { api })
-            val main = OkHttpClient.Builder().authenticator(authenticator).build()
+            val main = OkHttpClient.Builder().authenticator(TokenAuthenticator(store)).build()
+            main.newCall(Request.Builder().url(server.baseUrl + "groups").build())
+                .execute().close()
 
+            assertEquals(0, store.rejects.get())
+            assertEquals(SessionState.SignedIn("user-a"), store.currentSession)
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `a stale request cannot clear a newer session`() {
+        val store = FakeTokenAccess(AuthTokens("new-session-token", "user-a"))
+        val server = TestServer { _, _ -> 401 to "{}" }
+        try {
+            val main = OkHttpClient.Builder().authenticator(TokenAuthenticator(store)).build()
             main.newCall(
                 Request.Builder()
                     .url(server.baseUrl + "groups")
-                    .header("Authorization", "Bearer old-access")
+                    .header("Authorization", "Bearer old-session-token")
                     .build(),
-            ).execute().use { assertEquals(401, it.code) }
+            ).execute().close()
 
-            assertEquals(0, store.clears.get())
             assertEquals(0, store.rejects.get())
-            assertEquals("old-refresh", store.tokens?.refreshToken)
-            assertEquals(
-                SessionState.SignedIn("user-a", refreshDelayed = true),
-                store.currentSession,
-            )
+            assertEquals("new-session-token", store.tokens?.accessToken)
+            assertEquals(SessionState.SignedIn("user-a"), store.currentSession)
         } finally {
             server.stop()
         }

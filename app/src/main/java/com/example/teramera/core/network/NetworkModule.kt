@@ -50,9 +50,10 @@ object NetworkModule {
         .build()
 
     /**
-     * Auth calls get their own client: no bearer interceptor and, critically, no
-     * authenticator. A 401 from `/auth/refresh` must never re-enter the refresh
-     * path or it recurses until the OkHttp thread dies.
+     * better-auth calls get their own client with no bearer interceptor and no
+     * 401 authenticator. Password/Google sign-in 401s are credential errors, not
+     * evidence that an existing stored session should be cleared. Sign-out sends
+     * its own explicit Authorization header.
      */
     @Provides
     @Singleton

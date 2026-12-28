@@ -11,7 +11,7 @@
  */
 
 /** Shown at the top of the page; bump whenever the text changes materially. */
-export const PRIVACY_LAST_UPDATED = "16 December 2026";
+export const PRIVACY_LAST_UPDATED = "28 December 2026";
 
 const CONTACT_EMAIL = "devbulchandani876@gmail.com";
 
@@ -70,7 +70,7 @@ export function privacyPageHtml(origin: string): string {
  <div class="short">
   <h2>The short version</h2>
   <ul>
-   <li>We collect the details of the Google account you sign in with, the expense data you and your groups enter, and a device token so we can send you notifications.</li>
+   <li>You can sign in with Google or with an email address and password. For Google we receive your name, verified email and profile picture; for email/password we store your name, email and a hashed password. We also store the expense data you and your groups enter and a device token so we can send you notifications.</li>
    <li>Your groups can see the expenses, shares and balances you share with them. Nobody can see your data unless you are in a group together.</li>
    <li>We do not sell your data, we run no advertising or analytics trackers, and we never touch your money — teramera only records who owes whom.</li>
    <li>You can delete your account in the app (profile menu → Delete account) or ask us to access, correct or delete your data at any time by emailing <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a>.</li>
@@ -82,8 +82,13 @@ export function privacyPageHtml(origin: string): string {
 
  <h2>2. What we collect</h2>
 
- <h3>2.1 Your account, from Google Sign-In</h3>
- <p>teramera only signs you in with Google. When you sign in we receive your Google account identifier, your name, your email address (which Google has verified) and your profile picture URL. We never receive or store your Google password.</p>
+ <h3>2.1 Your account, from Google Sign-In or email + password</h3>
+ <p>You can create an account and sign in in either of two ways:</p>
+ <ul>
+  <li><b>Google Sign-In.</b> When you choose Continue with Google, we receive your Google account identifier, your name, your email address (which Google has verified) and your profile picture URL. We never receive or store your Google password.</li>
+  <li><b>Email and password.</b> If you create an email/password account, we store your name, email address and a password hash. Your password is hashed with scrypt before storage; we never store the plaintext password. We do not require email verification for this sign-in method.</li>
+ </ul>
+ <p>Authentication is handled by better-auth, an open-source library running inside our Cloudflare Worker. When you sign in, the app receives a session token, stores it in its private app storage, and sends it as a Bearer token on requests. We keep a server-side session record so you can sign out or delete your account, which revokes the session.</p>
 
  <h3>2.2 Your profile</h3>
  <ul>
@@ -118,7 +123,7 @@ export function privacyPageHtml(origin: string): string {
   <li>No advertising identifier and no third-party advertising, analytics or crash-reporting SDKs.</li>
   <li>No bank account, card or UPI PIN details. teramera does not move money; it only records who owes whom and, at most, opens your own UPI app with the amount pre-filled.</li>
  </ul>
- <p class="muted">The app itself asks Android for two things: internet access and permission to show notifications. It never installs apps: when a new version is available it opens the download in your browser, and Android's own installer handles the rest. Google's Firebase messaging library, which delivers notifications, adds its standard background-messaging permissions (network state, wake lock, and receiving Firebase messages). None of these can read your location, contacts, files, camera or microphone.</p>
+ <p class="muted">The app itself asks Android for two things: internet access and permission to show notifications. It never installs apps: when a new version is available it opens the PhonePe Appstore listing. Google's Firebase messaging library, which delivers notifications, adds its standard background-messaging permissions (network state, wake lock, and receiving Firebase messages). None of these can read your location, contacts, files, camera or microphone.</p>
 
  <h2>4. How we use your information</h2>
  <ul>
@@ -146,8 +151,8 @@ export function privacyPageHtml(origin: string): string {
  <h2>7. Service providers</h2>
  <p>We use a small number of providers who process data on our behalf and are bound to use it only for that purpose:</p>
  <ul>
-  <li><b>Google</b> — Sign-In (to authenticate you) and Firebase Cloud Messaging (to deliver notifications). Your use of Google Sign-In is also governed by Google's privacy policy.</li>
-  <li><b>Cloudflare</b> — hosting for the API, the database and the download page.</li>
+  <li><b>Google</b> — optional Google Sign-In (to authenticate you if you choose it) and Firebase Cloud Messaging (to deliver notifications). Your use of Google Sign-In is also governed by Google's privacy policy.</li>
+  <li><b>Cloudflare</b> — hosting for the API, database and landing page. better-auth, the authentication library, runs inside this Worker; it is not a separate processor.</li>
   <li><b>Resend</b> — delivery of invitation and payment-request emails, when email delivery is enabled.</li>
  </ul>
  <p>These providers may process data outside India. Where they do, we rely on their contractual data-protection terms. We do not use them for advertising.</p>
@@ -156,7 +161,8 @@ export function privacyPageHtml(origin: string): string {
  <ul>
   <li>All traffic between the app and our service is encrypted with HTTPS.</li>
   <li>Access to a group's data is checked on the server for every request — being a signed-in user is not enough; you must be a member of that group.</li>
-  <li>Sign-in tokens are kept in the app's private storage and can be revoked; session tokens are stored as hashes so a database leak does not expose them.</li>
+  <li>Sign-in tokens are kept in the app's private storage and sent only over HTTPS; sessions can be revoked by signing out or deleting your account.</li>
+  <li>Passwords are stored only as scrypt hashes, never as plaintext. Google ID tokens are verified against Google's signing keys and are not used as the app's session token.</li>
   <li>Access to production systems is limited to the operator.</li>
  </ul>
  <p>No system can be perfectly secure. If we ever become aware of a breach affecting your data, we will notify you and the authorities as required by law.</p>
@@ -176,7 +182,7 @@ export function privacyPageHtml(origin: string): string {
  <p>To use any of these rights, email <a href="mailto:${CONTACT_EMAIL}">${CONTACT_EMAIL}</a> from the address you signed up with. We will respond within 30 days. There is no fee.</p>
 
  <h3>Deleting your account</h3>
- <p>You can delete your account in the app: open the profile menu (your avatar, top right) and choose <b>Delete account</b>. It takes effect immediately. We erase your name, email address, profile picture and UPI ID, end every sign-in session, remove your notification registration, and delete any group in which you were the only member, together with its expenses and settlements.</p>
+ <p>You can delete your account in the app: open the profile menu (your avatar, top right) and choose <b>Delete account</b>. It takes effect immediately. We erase your name, email address, profile picture and UPI ID; delete your better-auth user row and linked sign-in records (including any password hash and Google account link); end every sign-in session; remove your notification registration; and delete any group in which you were the only member, together with its expenses and settlements.</p>
  <p>One honest caveat: expenses you shared with other people belong to that group's ledger. If they vanished, everyone else's balances would silently change. So in shared groups your entries stay, shown as a neutral <b>"Deleted account"</b> placeholder — the amounts and who owes whom survive, but nothing identifies you and nobody can contact you through them. If you would rather have those records removed too, email us and we will do it and tell your group members that the ledger changed. You can also email us from your registered address and we will delete the account for you within 30 days.</p>
 
  <h2>11. Children</h2>
@@ -245,12 +251,12 @@ export function deleteAccountPageHtml(origin: string): string {
  <p class="muted">This signs you out and deletes the data described below straight away.</p>
 
  <h2>Option 2 — by email</h2>
- <p>If you cannot open the app, email <a href="mailto:${CONTACT_EMAIL}?subject=Delete%20my%20teramera%20account">${CONTACT_EMAIL}</a> from your registered Google address and ask us to delete your account. We will do it and confirm within 30 days.</p>
+ <p>If you cannot open the app, email <a href="mailto:${CONTACT_EMAIL}?subject=Delete%20my%20teramera%20account">${CONTACT_EMAIL}</a> from your registered email address and ask us to delete your account. We will do it and confirm within 30 days.</p>
 
  <h2>What gets deleted</h2>
  <ul>
   <li>Your profile: name, email address, phone number (if any), profile picture and UPI ID.</li>
-  <li>Every sign-in session and refresh token — you are signed out everywhere.</li>
+  <li>Every sign-in session and linked sign-in method (Google account link and/or hashed password) — you are signed out everywhere.</li>
   <li>Your notification registration (device token).</li>
   <li>Any group where you were the only member, together with its expenses and settlements.</li>
  </ul>

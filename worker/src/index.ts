@@ -1,36 +1,11 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import {
-    issueRefreshToken,
-    sha256Hex,
-    signAccessToken,
-    verifyAccessToken,
-} from "./crypto";
+import { auth } from "./auth";
+import type { Env } from "./env";
 import { computeSplit, simplifyDebts, SplitType } from "./split";
 import { sendMail } from "./mail";
 import { deleteAccountPageHtml, privacyPageHtml } from "./privacy";
 import { STORE_QR_MODULES, STORE_QR_PATH, STORE_URL } from "./store-qr";
-
-interface Env {
-    DB: D1Database;
-    JWT_SECRET: string;
-    GOOGLE_CLIENT_ID?: string;
-    RESEND_API_KEY?: string;
-    INVITE_FROM_EMAIL?: string;
-    APP_BASE_URL?: string;
-    SMTP_HOST?: string;
-    SMTP_PORT?: string;
-    SMTP_USER?: string;
-    SMTP_PASS?: string;
-    APP_VERSION_CODE?: string;
-    APP_VERSION_NAME?: string;
-    /** Version actually live on the PhonePe Appstore; `/app/version` advertises only this. */
-    STORE_VERSION_CODE?: string;
-    STORE_VERSION_NAME?: string;
-    FCM_PROJECT_ID?: string;
-    FCM_CLIENT_EMAIL?: string;
-    FCM_PRIVATE_KEY?: string;
-}
 
 type AppEnv = { Bindings: Env; Variables: { userId: string } };
 
@@ -38,29 +13,9 @@ const app = new Hono<AppEnv>();
 
 // ---------- constants ----------
 
-const ACCESS_TTL_MINUTES = 15;
-
-/**
- * How long a rotated refresh token stays usable. Refresh rotation is not
- * idempotent over a lossy network: the server can revoke the old token and
- * issue a new one while the response is lost on the way back. Without a grace
- * window the client is left holding a dead token and has no way to recover
- * except signing in again. Keep this comfortably above a normal mobile retry.
- */
-const REFRESH_GRACE_MS = 2 * 60 * 1000;
-
 const METHODS = new Set(["UPI", "CASH", "BANK"]);
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function jwtDeps(env: Env) {
-    if (!env.JWT_SECRET) throw new HttpError(500, "Server misconfigured: JWT_SECRET not set");
-    return {
-        secret: env.JWT_SECRET,
-        accessTtlMinutes: ACCESS_TTL_MINUTES,
-        refreshTtlDays: 30,
-    };
-}
 
 type Row = Record<string, any>;
 
@@ -68,9 +23,39 @@ type Row = Record<string, any>;
 
 app.use("*", cors());
 
+// better-auth owns /api/auth/*. Register it before the app's session middleware
+// so sign-up, sign-in, sign-out and provider callbacks do not require a session.
+app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
+
+/**
+ * Mirror each better-auth user into the app's profile table. Existing ledgers
+ * and device tokens reference `users(id)`, so the row must exist before any
+ * handler touches those tables. Migrated legacy accounts already have this row
+ * with the same id, so INSERT OR IGNORE leaves their profile untouched.
+ */
+async function ensureProfileRow(c: any, user: {
+    id: string;
+    email?: string | null;
+    name?: string | null;
+    image?: string | null;
+}) {
+    await c.env.DB.prepare(
+        `INSERT OR IGNORE INTO users (id, phone, email, name, avatar_url, created_at)
+         VALUES (?, NULL, ?, ?, ?, ?)`,
+    )
+        .bind(
+            user.id,
+            user.email ?? null,
+            user.name ?? null,
+            user.image ?? null,
+            Date.now(),
+        )
+        .run();
+}
+
 app.use(async (c, next) => {
     if (
-        c.req.path.startsWith("/auth/") ||
+        c.req.path.startsWith("/api/auth/") ||
         c.req.path === "/" ||
         c.req.path === "/health" ||
         c.req.path === "/app/version" ||
@@ -81,13 +66,10 @@ app.use(async (c, next) => {
         c.req.path === "/delete-account.html" ||
         c.req.path.startsWith("/invite/")
     ) return next();
-    const header = c.req.header("Authorization");
-    if (!header?.startsWith("Bearer ")) {
-        return c.json({ message: "unauthorized" }, 401);
-    }
-    const parsed = await verifyAccessToken(jwtDeps(c.env), header.slice(7));
-    if (!parsed) return c.json({ message: "unauthorized" }, 401);
-    c.set("userId", parsed.sub);
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session) return c.json({ message: "unauthorized" }, 401);
+    c.set("userId", session.user.id);
+    await ensureProfileRow(c, session.user);
     await next();
 });
 
@@ -373,135 +355,6 @@ interface UserRow {
     email_verified?: number;
 }
 
-async function issueTokens(c: any, user: UserRow) {
-    const accessToken = await signAccessToken(jwtDeps(c.env), user.id);
-    const refresh = await issueRefreshToken();
-    await run(
-        c,
-        "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, 0, ?)",
-        crypto.randomUUID(),
-        user.id,
-        refresh.hash,
-        refresh.expiresAt,
-        Date.now(),
-    );
-    return {
-        accessToken,
-        refreshToken: refresh.token,
-        userId: user.id,
-        phone: user.phone ?? "",
-        email: user.email ?? "",
-        name: user.name ?? "",
-    };
-}
-
-// ---------- auth ----------
-//
-// v0.3.4: Google Sign-In is the only way in. Phone OTP and email+password
-// auth were removed because (a) no SMS provider is wired (codes only logged),
-// and (b) Google gives us a verified email + avatar for free.
-
-app.post("/auth/google", async (c) => {
-    const body = await c.req.json<{ idToken: string }>();
-    if (!body?.idToken) return jsonError(c, 400, "idToken is required");
-
-    const claims = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${body.idToken}`)
-        .then((r) => (r.ok ? r.json<any>() : null))
-        .catch(() => null);
-    if (!claims || claims.email_verified !== "true") {
-        return jsonError(c, 401, "Invalid Google ID token");
-    }
-    if (!c.env.GOOGLE_CLIENT_ID || c.env.GOOGLE_CLIENT_ID !== claims.aud) {
-        // without an exact audience match any Google-issued token for any app would work
-        return jsonError(c, 401, "Invalid Google ID token audience");
-    }
-    if (Number(claims.exp) < Date.now() / 1000) return jsonError(c, 401, "Google ID token expired");
-
-    let users = await rows<UserRow>(c, "SELECT * FROM users WHERE email = ?", claims.email);
-    if (users.length === 0) {
-        const id = crypto.randomUUID();
-        await run(
-            c,
-            "INSERT INTO users (id, email, name, avatar_url, created_at) VALUES (?, ?, ?, ?, ?)",
-            id, claims.email, claims.name ?? null, claims.picture ?? null, Date.now(),
-        );
-        users = [{ id, phone: null, email: claims.email, name: claims.name ?? null, avatar_url: claims.picture ?? null }];
-    }
-    return c.json(await issueTokens(c, users[0]));
-});
-
-// ---------- refresh / logout ----------
-
-// `revoked` stores 0 while a token is active and the revocation timestamp
-// (epoch millis) once it has been rotated. Values of 1 come from older builds
-// and from explicit logout; those are never given a grace window.
-app.post("/auth/refresh", async (c) => {
-    const body = await c.req.json<{ refreshToken: string }>();
-    if (!body?.refreshToken) return jsonError(c, 400, "refreshToken is required");
-    const hash = await sha256Hex(body.refreshToken);
-    const now = Date.now();
-    const [row] = await rows<Row>(
-        c,
-        "SELECT * FROM refresh_tokens WHERE token_hash = ?",
-        hash,
-    );
-    if (!row || (row.expires_at as number) < now) {
-        return jsonError(c, 401, "Invalid or expired refresh token");
-    }
-
-    const revokedAt = Number(row.revoked ?? 0);
-    if (revokedAt !== 0) {
-        // The token was already rotated. Allow a short retry window so a lost
-        // response (or process death before the save) cannot brick the session.
-        const withinGrace = revokedAt > 1 && now - revokedAt <= REFRESH_GRACE_MS;
-        if (!withinGrace) return jsonError(c, 401, "Invalid or expired refresh token");
-    } else {
-        // Claim the rotation atomically. If another request won the race we
-        // fall back to the grace check rather than issuing two token families.
-        const claim = await c.env.DB
-            .prepare("UPDATE refresh_tokens SET revoked = ? WHERE id = ? AND revoked = 0")
-            .bind(now, row.id)
-            .run();
-        if ((claim.meta?.changes ?? 0) === 0) {
-            const [fresh] = await rows<Row>(
-                c,
-                "SELECT revoked FROM refresh_tokens WHERE id = ?",
-                row.id,
-            );
-            const claimedAt = Number(fresh?.revoked ?? 0);
-            const withinGrace = claimedAt > 1 && now - claimedAt <= REFRESH_GRACE_MS;
-            if (!withinGrace) return jsonError(c, 401, "Invalid or expired refresh token");
-        }
-    }
-
-    const [user] = await rows<UserRow>(c, "SELECT * FROM users WHERE id = ?", row.user_id);
-    if (!user) return jsonError(c, 401, "User no longer exists");
-    return c.json(await issueTokens(c, user));
-});
-
-app.post("/auth/logout", async (c) => {
-    const body = await c.req.json<{ refreshToken?: string }>();
-    if (body?.refreshToken) {
-        const hash = await sha256Hex(body.refreshToken);
-        const [row] = await rows<Row>(
-            c,
-            "SELECT user_id FROM refresh_tokens WHERE token_hash = ?",
-            hash,
-        );
-        await run(c, "UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?", hash);
-        if (row) {
-            // Signing out must also burn predecessors still inside their grace
-            // window, otherwise an old rotated token could resurrect the session.
-            await run(
-                c,
-                "UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND revoked > 1",
-                row.user_id,
-            );
-        }
-    }
-    return c.body(null, 204);
-});
-
 // ---------- me ----------
 
 app.get("/me", async (c) => {
@@ -571,10 +424,6 @@ app.delete("/me", async (c) => {
     const userId = c.get("userId");
     const [user] = await rows<UserRow>(c, "SELECT * FROM users WHERE id = ?", userId);
     if (!user) return jsonError(c, 404, "User not found");
-    if (!user.email && user.name === DELETED_ACCOUNT_NAME) {
-        // Already anonymised (e.g. a race between two taps): nothing left to erase.
-        return c.json({ status: "deleted", id: userId });
-    }
 
     // Ledgers with nobody else in them go completely.
     const soleGroups = await rows<{ id: string }>(
@@ -602,6 +451,11 @@ app.delete("/me", async (c) => {
             "UPDATE users SET email = NULL, phone = NULL, name = ?, avatar_url = NULL, upi_id = NULL WHERE id = ?",
         ).bind(DELETED_ACCOUNT_NAME, userId),
     );
+    // The auth identity is separate from the anonymised ledger placeholder.
+    // Drop sessions and linked providers first, then the better-auth user.
+    statements.push(c.env.DB.prepare('DELETE FROM "session" WHERE "userId" = ?').bind(userId));
+    statements.push(c.env.DB.prepare('DELETE FROM "account" WHERE "userId" = ?').bind(userId));
+    statements.push(c.env.DB.prepare('DELETE FROM "user" WHERE "id" = ?').bind(userId));
     statements.push(c.env.DB.prepare("DELETE FROM refresh_tokens WHERE user_id = ?").bind(userId));
     statements.push(c.env.DB.prepare("DELETE FROM device_tokens WHERE user_id = ?").bind(userId));
     if (user.phone) {
@@ -2490,4 +2344,3 @@ function jsonError(c: any, status: any, message: string) {
 }
 
 export default app;
-

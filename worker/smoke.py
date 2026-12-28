@@ -4,14 +4,15 @@
     cd worker && python3 smoke.py           # wipe local DB, start server, run, stop
     cd worker && python3 smoke.py --reuse   # keep a running server + its data
 
-No login needed: the script mints HS256 access tokens for seeded users, so it
-covers the real auth middleware without Google. Every assertion prints "ok -".
+Every test user is a real better-auth account created through
+`POST /api/auth/sign-up/email` (or signed in for --reuse), and every API call
+uses the bearer token better-auth issued. Google's real ID tokens cannot be
+minted here; smoke checks that a garbage one is rejected cleanly, while manual
+device E2E remains documented in the PR. Every assertion prints "ok -".
 """
 
 import argparse
-import base64
-import hashlib
-import hmac
+from datetime import datetime, timezone
 import json
 import os
 import shutil
@@ -19,7 +20,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,18 +29,26 @@ from pathlib import Path
 WORKER = Path(__file__).resolve().parent
 PORT = 8787
 BASE = f"http://127.0.0.1:{PORT}"
-SECRET = "local-dev-secret-0123456789abcdef0123456789abcdef"
+AUTH_SECRET = "local-dev-better-auth-secret-0123456789abcdef0123456789abcdef"
+GOOGLE_SECRET = "local-dev-google-client-secret"
 DB = "teramera"
+PASSWORD = "password123"
 
-# Seeded once per run; the checks assume a clean DB, hence the wipe by default.
-USERS = [("user-a", "Alice"), ("user-b", "Bob"), ("user-c", "Cara")]
+# Real better-auth users created in init_auth_users() after the server is up.
+A = B = C = None
+UA = UB = UC = ""
 
 
 # ---------- server lifecycle ----------
 
 
 def env():
-    return {**os.environ, "JWT_SECRET": SECRET, "WRANGLER_SEND_METRICS": "false"}
+    return {
+        **os.environ,
+        "BETTER_AUTH_SECRET": AUTH_SECRET,
+        "GOOGLE_CLIENT_SECRET": GOOGLE_SECRET,
+        "WRANGLER_SEND_METRICS": "false",
+    }
 
 
 def wrangler(*args, check=True):
@@ -91,39 +99,28 @@ def reset_db():
 
 
 def ensure_dev_vars():
-    """CI has no local secrets file; wrangler reads JWT_SECRET from .dev.vars."""
+    """CI has no local secrets file; wrangler reads local auth secrets from .dev.vars."""
     path = WORKER / ".dev.vars"
-    if not path.exists():
-        path.write_text(f"JWT_SECRET={SECRET}\n")
+    existing = path.read_text() if path.exists() else ""
+    lines = existing.splitlines()
+    keys = {line.split("=", 1)[0] for line in lines if "=" in line}
+    defaults = {
+        "BETTER_AUTH_SECRET": AUTH_SECRET,
+        "GOOGLE_CLIENT_SECRET": GOOGLE_SECRET,
+    }
+    changed = False
+    for key, value in defaults.items():
+        if key not in keys:
+            lines.append(f"{key}={value}")
+            changed = True
+    if changed or not path.exists():
+        path.write_text("\n".join(lines) + "\n")
 
 
 def apply_schema():
     result = wrangler("d1", "execute", DB, "--local", "--file", "schema.sql", check=False)
     if result.returncode != 0:
         raise RuntimeError(f"schema.sql failed:\n{result.stdout}\n{result.stderr}")
-
-
-def seed_users():
-    values = ", ".join(
-        f"('{uid}', NULL, '{uid}@example.com', '{name}', 0)" for uid, name in USERS
-    )
-    d1(
-        "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) "
-        f"VALUES {values};"
-    )
-
-
-def seed_refresh_token(user_id="user-a"):
-    """Insert a known refresh token directly so rotation can be tested without Google."""
-    token = f"{uuid.uuid4()}.{uuid.uuid4()}"
-    digest = hashlib.sha256(token.encode()).hexdigest()
-    now_ms = int(time.time() * 1000)
-    expires = now_ms + 30 * 24 * 3600 * 1000
-    d1(
-        "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked, created_at) "
-        f"VALUES ('{uuid.uuid4()}', '{user_id}', '{digest}', {expires}, 0, {now_ms});"
-    )
-    return token
 
 
 def start_server():
@@ -166,37 +163,77 @@ def stop_server(proc):
 # ---------- API helpers ----------
 
 
-def b64(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def token(sub):
-    header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    payload = b64(
-        json.dumps(
-            {
-                "sub": sub,
-                "typ": "access",
-                "iat": int(time.time()),
-                "exp": int(time.time()) + 3600,
-            }
-        ).encode()
-    )
-    sig = b64(hmac.new(SECRET.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest())
-    return f"{header}.{payload}.{sig}"
-
-
-A, B = token("user-a"), token("user-b")
-C = token("user-c")
-
-
-def call(method, path, body=None, tok=A, expect=200):
+def auth_post(path, body=None, headers=None):
+    """Call a better-auth endpoint and return (status, parsed_json, headers)."""
     data = json.dumps(body).encode() if body is not None else None
+    req_headers = {"Content-Type": "application/json"} if body is not None else {}
+    req_headers.update(headers or {})
+    req = urllib.request.Request(BASE + path, data=data, method="POST", headers=req_headers)
+    try:
+        with urllib.request.urlopen(req) as r:
+            status, raw, response_headers = r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        status, raw, response_headers = e.code, e.read(), e.headers
+    parsed = json.loads(raw) if raw else None
+    return status, parsed, response_headers
+
+
+def issued_token(parsed, headers):
+    """Prefer the signed set-auth-token header; fall back to JSON token."""
+    return (headers.get("set-auth-token") or (parsed or {}).get("token") or "").strip()
+
+
+def sign_in(email, password=PASSWORD, expect=200):
+    status, parsed, headers = auth_post(
+        "/api/auth/sign-in/email",
+        {"email": email, "password": password},
+    )
+    assert status == expect, f"sign-in {email} -> {status} {parsed} (expected {expect})"
+    if expect != 200:
+        return parsed
+    token = issued_token(parsed, headers)
+    user_id = (parsed or {}).get("user", {}).get("id", "")
+    assert token and user_id, f"sign-in {email} did not return a session token/user: {parsed}"
+    return user_id, token
+
+
+def sign_up(email, name=None, password=PASSWORD):
+    """Create a real better-auth user, or sign in when --reuse hits an existing one."""
+    name = name or email.split("@")[0].replace("-", " ").title()
+    status, parsed, headers = auth_post(
+        "/api/auth/sign-up/email",
+        {"name": name, "email": email, "password": password},
+    )
+    if status == 422 and str((parsed or {}).get("code", "")).startswith("USER_ALREADY_EXISTS"):
+        return sign_in(email, password)
+    assert status == 200, f"sign-up {email} -> {status} {parsed}"
+    token = issued_token(parsed, headers)
+    user_id = (parsed or {}).get("user", {}).get("id", "")
+    assert token and user_id, f"sign-up {email} did not return a session token/user: {parsed}"
+    return user_id, token
+
+
+def init_auth_users():
+    global A, B, C, UA, UB, UC
+    UA, A = sign_up("user-a@example.com", "Alice")
+    UB, B = sign_up("user-b@example.com", "Bob")
+    UC, C = sign_up("user-c@example.com", "Cara")
+
+
+def call(method, path, body=None, tok=None, expect=200):
+    if tok is None:
+        tok = A
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(
         BASE + path,
         data=data,
         method=method,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req) as r:
@@ -247,66 +284,109 @@ def check(label, cond, detail=""):
 # ---------- the checks ----------
 
 
-def run_refresh_checks():
-    # ---- rotation returns a fresh, usable pair ----
-    old = seed_refresh_token()
-    rotated = call("POST", "/auth/refresh", {"refreshToken": old})
-    check("refresh rotates the token", rotated["refreshToken"] != old, rotated)
-    check("refresh returns a new access token", bool(rotated["accessToken"]), rotated)
-    check("refresh keeps the same user", rotated["userId"] == "user-a", rotated)
+def run_auth_checks():
+    """Real better-auth sessions: signup, signin, errors, sign-out, TTL, Google rejection."""
+    # init_auth_users() created these through /api/auth/sign-up/email with real ids.
+    check("sign-up issued server-generated user ids", UA and UB and UC and len({UA, UB, UC}) == 3)
+    me = call("GET", "/me", tok=A)
+    check("sign-up bearer reaches /me", me["id"] == UA, me)
+    check("profile row is lazily created with the sign-up name", me["name"] == "Alice", me)
 
-    # ---- a just-rotated token may be retried (lost response / process death) ----
-    reused = call("POST", "/auth/refresh", {"refreshToken": old})
-    check("old token works inside the grace window", reused["refreshToken"] != old, reused)
-    check("grace rotation keeps the user", reused["userId"] == "user-a", reused)
+    # ---- sign in again with email + password; same user, new bearer session ----
+    signed_id, signed_tok = sign_in("user-a@example.com")
+    check("password sign-in resolves to the same user id", signed_id == UA, signed_id)
+    check("password sign-in bearer reaches /me", call("GET", "/me", tok=signed_tok)["id"] == UA)
+    _, signin_body, _ = auth_post(
+        "/api/auth/sign-in/email",
+        {"email": "user-a@example.com", "password": PASSWORD},
+    )
+    check(
+        "password sign-in works without email verification",
+        signin_body["user"]["emailVerified"] is False and bool(signin_body["token"]),
+        signin_body,
+    )
 
-    # ---- a token revoked outside the grace window is rejected ----
-    old_digest = hashlib.sha256(old.encode()).hexdigest()
-    d1(f"UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = '{old_digest}';")
-    call("POST", "/auth/refresh", {"refreshToken": old}, expect=401)
-    check("token revoked outside the grace window is rejected", True)
+    # ---- password is stored hashed, never as plaintext ----
+    pw_row = d1(f"SELECT password FROM account WHERE userId = '{UA}' AND providerId = 'credential';")
+    check("credential account stores a hash, not the plaintext password", PASSWORD not in pw_row and '"password": "' in pw_row, pw_row[:120])
 
-    # ---- concurrent refreshes of one token must all succeed, never 500 ----
-    shared = seed_refresh_token("user-b")
-    results = []
+    # ---- session lifetime is the configured 30-day sliding window ----
+    session_body = call("GET", "/api/auth/get-session", tok=signed_tok)
+    created = datetime.fromisoformat(session_body["session"]["createdAt"].replace("Z", "+00:00"))
+    expires = datetime.fromisoformat(session_body["session"]["expiresAt"].replace("Z", "+00:00"))
+    lifetime_days = (expires - created).total_seconds() / 86400
+    check("mobile session lifetime is 30 days", 29.9 <= lifetime_days <= 30.1, lifetime_days)
 
-    def refresh_once():
-        results.append(call("POST", "/auth/refresh", {"refreshToken": shared}))
+    # ---- duplicate email ----
+    dup_status, dup_body, _ = auth_post(
+        "/api/auth/sign-up/email",
+        {"name": "Alice Clone", "email": "user-a@example.com", "password": PASSWORD},
+    )
+    check(
+        "duplicate email is rejected cleanly",
+        dup_status == 422 and dup_body.get("code") == "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL",
+        (dup_status, dup_body),
+    )
 
-    threads = [threading.Thread(target=refresh_once) for _ in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    check("concurrent refreshes all succeed", len(results) == 4, results)
-    check("concurrent refreshes return tokens", all(r["refreshToken"] for r in results), results)
-    call("POST", "/auth/refresh", {"refreshToken": results[0]["refreshToken"]})
-    check("a token issued under concurrency is valid", True)
+    # ---- wrong password ----
+    bad_status, bad_body, _ = auth_post(
+        "/api/auth/sign-in/email",
+        {"email": "user-a@example.com", "password": "definitely-wrong"},
+    )
+    check(
+        "wrong password is rejected cleanly",
+        bad_status == 401 and bad_body.get("code") == "INVALID_EMAIL_OR_PASSWORD",
+        (bad_status, bad_body),
+    )
 
-    # ---- logout revokes immediately: no grace for an explicit sign-out ----
-    logout_token = seed_refresh_token("user-c")
-    call("POST", "/auth/logout", {"refreshToken": logout_token}, tok="", expect=204)
-    call("POST", "/auth/refresh", {"refreshToken": logout_token}, expect=401)
-    check("logout revokes without a grace window", True)
+    # ---- invalid / missing bearer ----
+    call("GET", "/me", tok="not-a-real-session-token", expect=401)
+    call("GET", "/me", tok="", expect=401)
+    check("invalid or missing bearer is rejected with 401", True)
+
+    # ---- sign-out revokes that session and only that session ----
+    out_id, out_tok = sign_up("signout@example.com", "Sign Out")
+    check("throwaway sign-out user can call /me", call("GET", "/me", tok=out_tok)["id"] == out_id)
+    signout_status, signout_body, signout_headers = auth_post(
+        "/api/auth/sign-out",
+        headers={"Authorization": f"Bearer {out_tok}"},
+    )
+    check(
+        "sign-out succeeds without a request body",
+        signout_status == 200 and signout_body.get("success") is True,
+        (signout_status, signout_body),
+    )
+    call("GET", "/me", tok=out_tok, expect=401)
+    check("signed-out bearer is rejected", True)
+    _, fresh_tok = sign_in("signout@example.com")
+    check("a fresh sign-in after sign-out works", call("GET", "/me", tok=fresh_tok)["id"] == out_id)
+
+    # ---- native Google ID-token path rejects garbage, never 500 ----
+    google_status, google_body, google_headers = auth_post(
+        "/api/auth/sign-in/social",
+        {"provider": "google", "idToken": {"token": "not-a-real-google-id-token"}},
+    )
+    check(
+        "garbage Google ID token is rejected cleanly",
+        google_status == 401 and google_body.get("code") == "INVALID_TOKEN",
+        (google_status, google_body),
+    )
+    check(
+        "rejected Google token issues no session",
+        not google_headers.get("set-auth-token") and not google_body.get("token"),
+        google_body,
+    )
 
 
 def run_debt_balance_checks():
     """Group-simplified debts must match what /balances shows on Home/Settle."""
-    for uid, name in [
-        ("debt-owner", "Gautam"),
-        ("debt-dhiraj", "Dhiraj"),
-        ("debt-dev", "Dev"),
-    ]:
-        d1(
-            "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) "
-            f"VALUES ('{uid}', NULL, '{uid}@example.com', '{name}', 0);"
-        )
-    owner = token("debt-owner")
-    dhiraj = token("debt-dhiraj")
+    debt_owner, owner = sign_up("debt-owner@example.com", "Gautam")
+    debt_dhiraj, dhiraj = sign_up("debt-dhiraj@example.com", "Dhiraj")
+    debt_dev, _ = sign_up("debt-dev@example.com", "Dev")
 
     group = call("POST", "/groups", {"name": "Debt balance"}, tok=owner)["id"]
-    call("POST", f"/groups/{group}/members", {"userId": "debt-dhiraj"}, tok=owner)
-    call("POST", f"/groups/{group}/members", {"userId": "debt-dev"}, tok=owner)
+    call("POST", f"/groups/{group}/members", {"userId": debt_dhiraj}, tok=owner)
+    call("POST", f"/groups/{group}/members", {"userId": debt_dev}, tok=owner)
 
     # ₹407 paid by the owner for Dhiraj alone.
     debt = call(
@@ -317,8 +397,8 @@ def run_debt_balance_checks():
             "title": "Debt transfer",
             "amountMinor": 40700,
             "splitType": "EQUAL",
-            "participantIds": ["debt-dhiraj"],
-            "paidByUserId": "debt-owner",
+            "participantIds": [debt_dhiraj],
+            "paidByUserId": debt_owner,
         },
         tok=owner,
     )
@@ -332,8 +412,8 @@ def run_debt_balance_checks():
             "title": "Snacks",
             "amountMinor": 6800,
             "splitType": "EQUAL",
-            "participantIds": ["debt-owner", "debt-dhiraj", "debt-dev"],
-            "paidByUserId": "debt-dhiraj",
+            "participantIds": [debt_owner, debt_dhiraj, debt_dev],
+            "paidByUserId": debt_dhiraj,
         },
         tok=dhiraj,
     )
@@ -342,13 +422,13 @@ def run_debt_balance_checks():
     nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
     check(
         "group nets match the reported case",
-        nets == {"debt-owner": 38433, "debt-dhiraj": -36167, "debt-dev": -2266},
+        nets == {debt_owner: 38433, debt_dhiraj: -36167, debt_dev: -2266},
         nets,
     )
     balances = {b["userId"]: b["netMinor"] for b in call("GET", "/balances", tok=owner)}
     check(
         "home balances include both debtors",
-        balances.get("debt-dhiraj") == 36167 and balances.get("debt-dev") == 2266,
+        balances.get(debt_dhiraj) == 36167 and balances.get(debt_dev) == 2266,
         balances,
     )
 
@@ -356,7 +436,7 @@ def run_debt_balance_checks():
     call(
         "PATCH",
         f"/expenses/{debt['id']}",
-        {"participantIds": ["debt-dhiraj", "debt-dev"], "splitType": "EQUAL"},
+        {"participantIds": [debt_dhiraj, debt_dev], "splitType": "EQUAL"},
         tok=owner,
     )
     detail = call("GET", f"/groups/{group}/detail", tok=owner)
@@ -364,13 +444,13 @@ def run_debt_balance_checks():
     check("edited expense includes both debtors", edited["participantCount"] == 2, edited)
     check(
         "edited expense exposes its participant ids",
-        set(edited["participantIds"]) == {"debt-dhiraj", "debt-dev"},
+        set(edited["participantIds"]) == {debt_dhiraj, debt_dev},
         edited,
     )
     balances = {b["userId"]: b["netMinor"] for b in call("GET", "/balances", tok=owner)}
     check(
         "balances follow the edited participants",
-        balances.get("debt-dhiraj") == 15817 and balances.get("debt-dev") == 22616,
+        balances.get(debt_dhiraj) == 15817 and balances.get(debt_dev) == 22616,
         balances,
     )
 
@@ -378,13 +458,13 @@ def run_debt_balance_checks():
     call(
         "PATCH",
         f"/expenses/{debt['id']}",
-        {"participantIds": ["debt-dhiraj"], "splitType": "EQUAL"},
+        {"participantIds": [debt_dhiraj], "splitType": "EQUAL"},
         tok=owner,
     )
     balances = {b["userId"]: b["netMinor"] for b in call("GET", "/balances", tok=owner)}
     check(
         "removing a participant restores the single debt",
-        balances.get("debt-dhiraj") == 36167 and balances.get("debt-dev") == 2266,
+        balances.get(debt_dhiraj) == 36167 and balances.get(debt_dev) == 2266,
         balances,
     )
 
@@ -402,16 +482,11 @@ def run_settle_attribution_checks():
     run_id = uuid.uuid4().hex[:8]
 
     def seed_users(prefix, names):
-        ids = tuple(f"{prefix}-{index}" for index in range(len(names)))
-        d1(
-            "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) VALUES "
-            + ", ".join(
-                f"('{uid}', NULL, '{uid}@example.com', '{name}', 0)"
-                for uid, name in zip(ids, names)
-            )
-            + ";"
-        )
-        return ids, [token(uid) for uid in ids]
+        created = [
+            sign_up(f"{prefix}-{index}@example.com", name)
+            for index, name in enumerate(names)
+        ]
+        return tuple(uid for uid, _ in created), [tok for _, tok in created]
 
     def nets_of(detail):
         return {b["userId"]: b["netMinor"] for b in detail["balances"]}
@@ -433,10 +508,10 @@ def run_settle_attribution_checks():
     }, tok=tok_creditor)
     # A group the debtor is not in must never absorb the payment.
     outsider = call("POST", "/groups", {"name": "Outsider group"}, tok=tok_creditor)["id"]
-    call("POST", f"/groups/{outsider}/members", {"userId": "user-c"}, tok=tok_creditor)
+    call("POST", f"/groups/{outsider}/members", {"userId": UC}, tok=tok_creditor)
     call("POST", "/expenses", {
         "groupId": outsider, "title": "Outsider lunch", "amountMinor": 10000,
-        "splitType": "EQUAL", "participantIds": [creditor, "user-c"], "paidByUserId": "user-c",
+        "splitType": "EQUAL", "participantIds": [creditor, UC], "paidByUserId": UC,
     }, tok=tok_creditor)
 
     balances = {b["userId"]: b["netMinor"] for b in call("GET", "/balances", tok=tok_creditor)}
@@ -469,7 +544,7 @@ def run_settle_attribution_checks():
     )
     check(
         "a group the debtor is not in is untouched",
-        nets_of(outsider_detail) == {creditor: -5000, "user-c": 5000},
+        nets_of(outsider_detail) == {creditor: -5000, UC: 5000},
         outsider_detail["balances"],
     )
     older_settles = call("GET", f"/settlements/groups/{older}", tok=tok_debtor)
@@ -652,14 +727,10 @@ def run_settle_attribution_checks():
 
 def run_team_expense_checks():
     """Any current member of a group may edit or delete its expenses (#42)."""
-    ids = ("team-owner", "team-member", "team-third")
-    d1(
-        "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) VALUES "
-        "('team-owner', NULL, 'team-owner@example.com', 'Tara', 0), "
-        "('team-member', NULL, 'team-member@example.com', 'Mihir', 0), "
-        "('team-third', NULL, 'team-third@example.com', 'Nisha', 0);"
-    )
-    owner, member, third = (token(uid) for uid in ids)
+    owner_id, owner = sign_up("team-owner@example.com", "Tara")
+    member_id, member = sign_up("team-member@example.com", "Mihir")
+    third_id, third = sign_up("team-third@example.com", "Nisha")
+    ids = (owner_id, member_id, third_id)
     gid = call("POST", "/groups", {"name": "Team ledger"}, tok=owner)["id"]
     for uid in ids[1:]:
         call("POST", f"/groups/{gid}/members", {"userId": uid}, tok=owner)
@@ -767,7 +838,7 @@ def run_team_expense_checks():
     call(
         "PATCH",
         f"/expenses/{two_payer['id']}",
-        {"participantIds": [ids[0], ids[1], "user-a"]},
+        {"participantIds": [ids[0], ids[1], UA]},
         tok=member,
         expect=403,
     )
@@ -817,17 +888,10 @@ def run_team_expense_checks():
 
 def run_expense_edit_payments_checks():
     """Editing payers (#47): PATCH payments[] rewrites the logical expense in one batch."""
-    edit_a, edit_b, edit_c = "edit-a", "edit-b", "edit-c"
-    edit_out = "edit-outsider"  # exists, but is never a member of the group
-    d1(
-        "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) VALUES "
-        f"('{edit_a}', NULL, '{edit_a}@example.com', 'Ana', 0), "
-        f"('{edit_b}', NULL, '{edit_b}@example.com', 'Ben', 0), "
-        f"('{edit_c}', NULL, '{edit_c}@example.com', 'Cleo', 0), "
-        f"('{edit_out}', NULL, '{edit_out}@example.com', 'Otto', 0);"
-    )
-    tok_a, tok_b = token(edit_a), token(edit_b)
-    tok_out = token(edit_out)
+    edit_a, tok_a = sign_up("edit-a@example.com", "Ana")
+    edit_b, tok_b = sign_up("edit-b@example.com", "Ben")
+    edit_c, _ = sign_up("edit-c@example.com", "Cleo")
+    edit_out, tok_out = sign_up("edit-outsider@example.com", "Otto")  # never a group member
     gid = call("POST", "/groups", {"name": "Edit payers"}, tok=tok_a)["id"]
     for uid in (edit_b, edit_c):
         call("POST", f"/groups/{gid}/members", {"userId": uid}, tok=tok_a)
@@ -847,7 +911,12 @@ def run_expense_edit_payments_checks():
         return {s["userId"]: s["amountMinor"] for s in entry["shares"]}
 
     def payments_of(entry):
-        return [(p["userId"], p["amountMinor"]) for p in entry["payments"]]
+        # User ids are server-generated now; order by amount (then id) so the
+        # assertions do not depend on which random id sorts first in D1.
+        return sorted(
+            ((p["userId"], p["amountMinor"]) for p in entry["payments"]),
+            key=lambda item: (-item[1], item[0]),
+        )
 
     # ---- a single-payer EQUAL expense, edited into two payers ----
     created = call("POST", "/expenses", {
@@ -913,7 +982,7 @@ def run_expense_edit_payments_checks():
     stored = d1(f"SELECT created_by, created_at FROM expenses WHERE id = '{first_id}';")
     check(
         "the payer rewrite preserves the creator and the date",
-        '"created_by": "edit-a"' in stored and f'"created_at": {created_at}' in stored,
+        f'"created_by": "{edit_a}"' in stored and f'"created_at": {created_at}' in stored,
         stored,
     )
 
@@ -950,8 +1019,8 @@ def run_expense_edit_payments_checks():
         "two payers -> one payer",
         single["payerCount"] == 1
         and payments_of(single) == [(edit_a, 30000)]
-        and single["shares"] == [{"userId": edit_a, "amountMinor": 15000},
-                                 {"userId": edit_b, "amountMinor": 15000}],
+        and {s["userId"]: s["amountMinor"] for s in single["shares"]}
+        == {edit_a: 15000, edit_b: 15000},
         single,
     )
     check(
@@ -1160,13 +1229,8 @@ def run_expense_edit_payments_checks():
 
 def run_account_deletion_checks():
     """In-app account deletion (#17): erases identity, revokes sessions, keeps shared ledgers correct."""
-    del_owner, del_friend = "del-owner", "del-friend"
-    d1(
-        "INSERT OR REPLACE INTO users (id, phone, email, name, created_at) VALUES "
-        f"('{del_owner}', NULL, '{del_owner}@example.com', 'Dana', 0), "
-        f"('{del_friend}', NULL, '{del_friend}@example.com', 'Femi', 0);"
-    )
-    tok_owner, tok_friend = token(del_owner), token(del_friend)
+    del_owner, tok_owner = sign_up("del-owner@example.com", "Dana")
+    del_friend, tok_friend = sign_up("del-friend@example.com", "Femi")
 
     shared_gid = call("POST", "/groups", {"name": "Shared ledger"}, tok=tok_owner)["id"]
     call("POST", f"/groups/{shared_gid}/members", {"userId": del_friend}, tok=tok_owner)
@@ -1180,7 +1244,6 @@ def run_account_deletion_checks():
         "splitType": "EQUAL", "participantIds": [del_owner], "paidByUserId": del_owner,
     }, tok=tok_owner)
     call("POST", "/devices", {"token": "del-device-token"}, tok=tok_owner)
-    refresh = seed_refresh_token(del_owner)
 
     before = call("GET", f"/groups/{shared_gid}/detail", tok=tok_friend)
     check("shared ledger exists before deletion", before["totalSpentMinor"] == 30000, before["totalSpentMinor"])
@@ -1203,8 +1266,30 @@ def run_account_deletion_checks():
     check("deleted email is no longer discoverable", True)
 
     # ---- every credential is dead ----
-    call("POST", "/auth/refresh", {"refreshToken": refresh}, tok="", expect=401)
-    check("a deleted account's refresh token is rejected", True)
+    call("GET", "/me", tok=tok_owner, expect=401)
+    check("a deleted account's bearer session is rejected", True)
+    auth_rows = d1(
+        f'SELECT '
+        f'(SELECT COUNT(*) FROM "user" WHERE id = \'{del_owner}\') AS users, '
+        f'(SELECT COUNT(*) FROM "session" WHERE userId = \'{del_owner}\') AS sessions, '
+        f'(SELECT COUNT(*) FROM "account" WHERE userId = \'{del_owner}\') AS accounts;'
+    )
+    check(
+        "better-auth user, sessions and linked accounts are deleted",
+        auth_rows.count('"users": 0') == 1
+        and auth_rows.count('"sessions": 0') == 1
+        and auth_rows.count('"accounts": 0') == 1,
+        auth_rows,
+    )
+    dead_status, dead_body, _ = auth_post(
+        "/api/auth/sign-in/email",
+        {"email": "del-owner@example.com", "password": PASSWORD},
+    )
+    check(
+        "a deleted account cannot sign in again",
+        dead_status == 401 and dead_body.get("code") == "INVALID_EMAIL_OR_PASSWORD",
+        (dead_status, dead_body),
+    )
     devices_txt = d1(f"SELECT COUNT(*) AS n FROM device_tokens WHERE user_id = '{del_owner}';")
     check("the device token is removed", '"n": 0' in devices_txt, devices_txt)
 
@@ -1235,24 +1320,30 @@ def run_account_deletion_checks():
         nets.get(del_friend) == -15000 and nets.get(del_owner) == 15000,
         nets,
     )
-    check(
-        "delete is idempotent for the same account",
-        call("DELETE", "/me", tok=tok_owner).get("status") == "deleted",
-    )
+    call("DELETE", "/me", tok=tok_owner, expect=401)
+    check("a deleted account's session cannot call /me again", True)
     me = call("GET", "/me", tok=tok_friend)
     check("the other member's account is untouched", me["id"] == del_friend, me)
 
-    # The creator (the deleted account) is the only one who may delete the group.
-    call("DELETE", f"/groups/{shared_gid}", tok=tok_owner)
+    # The creator's auth identity is gone, so clean the remaining test ledger
+    # directly from D1 (no live account can own a group for a deleted user).
+    for sql in (
+        f"DELETE FROM expense_shares WHERE expense_id IN (SELECT id FROM expenses WHERE group_id = '{shared_gid}');",
+        f"DELETE FROM settlements WHERE group_id = '{shared_gid}';",
+        f"DELETE FROM expenses WHERE group_id = '{shared_gid}';",
+        f"DELETE FROM memberships WHERE group_id = '{shared_gid}';",
+        f"DELETE FROM groups WHERE id = '{shared_gid}';",
+    ):
+        d1(sql)
     check("account-deletion test cleaned up", True)
 
 
 def run_checks():
-    run_refresh_checks()
+    run_auth_checks()
     # ---- group + multi-payer expense ----
     group = call("POST", "/groups", {"name": "Goa Trip"})
     gid = group["id"]
-    call("POST", f"/groups/{gid}/members", {"userId": "user-b"})
+    call("POST", f"/groups/{gid}/members", {"userId": UB})
 
     created = call(
         "POST",
@@ -1262,10 +1353,10 @@ def run_checks():
             "title": "Dinner",
             "amountMinor": 10000,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-b"],
+            "participantIds": [UA, UB],
             "payments": [
-                {"userId": "user-a", "amountMinor": 6000},
-                {"userId": "user-b", "amountMinor": 4000},
+                {"userId": UA, "amountMinor": 6000},
+                {"userId": UB, "amountMinor": 4000},
             ],
         },
     )
@@ -1278,7 +1369,7 @@ def run_checks():
     check("participants are 2", exp["participantCount"] == 2, exp)
     check("worst case count present", detail["worstCasePayments"] == 1, detail["worstCasePayments"])
     nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
-    check("nets are balanced", nets == {"user-a": 1000, "user-b": -1000}, detail["balances"])
+    check("nets are balanced", nets == {UA: 1000, UB: -1000}, detail["balances"])
     check("one simplified transfer", len(detail["simplifiedDebts"]) == 1, detail["simplifiedDebts"])
     check(
         "the caller comes first in the member list",
@@ -1292,7 +1383,7 @@ def run_checks():
     )
 
     member_paid = {m["id"]: m.get("paidMinor") for m in detail["members"]}
-    check("member spend is broken down", member_paid == {"user-a": 6000, "user-b": 4000}, member_paid)
+    check("member spend is broken down", member_paid == {UA: 6000, UB: 4000}, member_paid)
     check("creator can delete own expense", exp.get("canDelete") is True, exp)
     detail_b = call("GET", f"/groups/{gid}/detail", tok=B)
     check(
@@ -1333,7 +1424,7 @@ def run_checks():
     balances = call("GET", "/balances")
     check(
         "friend balance 1000",
-        {b["userId"]: b["netMinor"] for b in balances} == {"user-b": 1000},
+        {b["userId"]: b["netMinor"] for b in balances} == {UB: 1000},
         balances,
     )
 
@@ -1344,7 +1435,7 @@ def run_checks():
     check("edited total", exp["amountMinor"] == 20000, exp)
     check("edited myShare", exp["myShareMinor"] == 10000, exp)
     nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
-    check("edited nets", nets == {"user-a": 2000, "user-b": -2000}, nets)
+    check("edited nets", nets == {UA: 2000, UB: -2000}, nets)
     check("edited title", exp["title"] == "Dinner (bigger)", exp)
 
     # ---- exact split ----
@@ -1356,14 +1447,14 @@ def run_checks():
             "title": "Cab",
             "amountMinor": 10000,
             "splitType": "EXACT",
-            "participants": {"user-a": 7000, "user-b": 3000},
-            "paidByUserId": "user-a",
+            "participants": {UA: 7000, UB: 3000},
+            "paidByUserId": UA,
         },
     )
     detail = call("GET", f"/groups/{gid}/detail")
     check("two logical expenses", len(detail["expenses"]) == 2, detail["expenses"])
     nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
-    check("exact split nets", nets == {"user-a": 5000, "user-b": -5000}, nets)
+    check("exact split nets", nets == {UA: 5000, UB: -5000}, nets)
     check(
         "one transfer covers both",
         len(detail["simplifiedDebts"]) == 1 and detail["simplifiedDebts"][0]["amountMinor"] == 5000,
@@ -1374,13 +1465,13 @@ def run_checks():
     call("PATCH", f"/expenses/{exact['id']}", {"title": "Cab ride"})
     detail = call("GET", f"/groups/{gid}/detail")
     nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
-    check("exact split preserved on title edit", nets == {"user-a": 5000, "user-b": -5000}, nets)
+    check("exact split preserved on title edit", nets == {UA: 5000, UB: -5000}, nets)
 
     # ---- editing the total of an EXACT expense keeps the 70/30 proportion ----
     call("PATCH", f"/expenses/{exact['id']}", {"amountMinor": 20000})
     detail = call("GET", f"/groups/{gid}/detail")
     nets = {b["userId"]: b["netMinor"] for b in detail["balances"]}
-    check("exact proportions scale with total", nets == {"user-a": 8000, "user-b": -8000}, nets)
+    check("exact proportions scale with total", nets == {UA: 8000, UB: -8000}, nets)
     check(
         "double-size exact expense",
         [e for e in detail["expenses"] if e["id"] == exact["id"]][0]["amountMinor"] == 20000,
@@ -1403,8 +1494,8 @@ def run_checks():
         "/settlements",
         {
             "groupId": gid,
-            "payerUserId": "user-b",
-            "paidToUserId": "user-a",
+            "payerUserId": UB,
+            "paidToUserId": UA,
             "amountMinor": 8001,
             "method": "UPI",
         },
@@ -1416,8 +1507,8 @@ def run_checks():
         "/settlements",
         {
             "groupId": gid,
-            "payerUserId": "user-b",
-            "paidToUserId": "user-a",
+            "payerUserId": UB,
+            "paidToUserId": UA,
             "amountMinor": 8000,
             "method": "UPI",
         },
@@ -1441,28 +1532,28 @@ def run_checks():
             "title": "Coffee",
             "amountMinor": 3000,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-b"],
-            "paidByUserId": "user-a",
+            "participantIds": [UA, UB],
+            "paidByUserId": UA,
         },
     )
     balances = call("GET", "/balances")
     check(
         "group-less expense hits friend balance",
-        {b["userId"]: b["netMinor"] for b in balances} == {"user-b": 1500},
+        {b["userId"]: b["netMinor"] for b in balances} == {UB: 1500},
         balances,
     )
     # user-b owes user-a 1500 from Coffee: overpaying is refused, exact is fine.
     call(
         "POST",
         "/settlements",
-        {"payerUserId": "user-b", "paidToUserId": "user-a", "amountMinor": 1600, "method": "CASH"},
+        {"payerUserId": UB, "paidToUserId": UA, "amountMinor": 1600, "method": "CASH"},
         expect=400,
     )
     check("group-less settlement over the outstanding balance is rejected", True)
     call(
         "POST",
         "/settlements",
-        {"payerUserId": "user-b", "paidToUserId": "user-a", "amountMinor": 1500, "method": "CASH"},
+        {"payerUserId": UB, "paidToUserId": UA, "amountMinor": 1500, "method": "CASH"},
     )
     check("group-less settlement of the exact outstanding balance is accepted", True)
 
@@ -1475,8 +1566,8 @@ def run_checks():
             "title": "Forged debt",
             "amountMinor": 1000,
             "splitType": "EQUAL",
-            "participantIds": ["user-b", "user-c"],
-            "payments": [{"userId": "user-b", "amountMinor": 1000}],
+            "participantIds": [UB, UC],
+            "payments": [{"userId": UB, "amountMinor": 1000}],
         },
         expect=403,
     )
@@ -1489,8 +1580,8 @@ def run_checks():
             "title": "Accepted debt",
             "amountMinor": 1000,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-b"],
-            "payments": [{"userId": "user-b", "amountMinor": 1000}],
+            "participantIds": [UA, UB],
+            "payments": [{"userId": UB, "amountMinor": 1000}],
         },
     )
     check("participant can accept a debt paid by someone else", True)
@@ -1502,15 +1593,15 @@ def run_checks():
             "title": "Shared lunch",
             "amountMinor": 700,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-b"],
-            "paidByUserId": "user-a",
+            "participantIds": [UA, UB],
+            "paidByUserId": UA,
         },
     )
     check("payer may split a personal expense with another member", True)
 
     # ---- friend lookup by email (what the add-expense picker calls) ----
     found = call("GET", "/users/find?email=user-c@example.com")
-    check("find user by email", found["id"] == "user-c", found)
+    check("find user by email", found["id"] == UC, found)
     # An email lookup must not disclose anything beyond the name (privacy policy, section 6).
     check("find user by email never discloses a phone number", not found.get("phone"), found)
     # someone you're square with is still a valid split partner
@@ -1522,12 +1613,12 @@ def run_checks():
             "title": "Museum",
             "amountMinor": 2000,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-c"],
-            "paidByUserId": "user-a",
+            "participantIds": [UA, UC],
+            "paidByUserId": UA,
         },
     )
     balances = {b["userId"]: b["netMinor"] for b in call("GET", "/balances")}
-    check("split with a zero-balance friend works", balances.get("user-c") == 1000, balances)
+    check("split with a zero-balance friend works", balances.get(UC) == 1000, balances)
     call("GET", "/users/find?email=nobody@example.com", expect=404)
     call("GET", "/users/find?email=not-an-email", expect=400)
 
@@ -1555,8 +1646,8 @@ def run_checks():
             "title": "Bad",
             "amountMinor": 100.5,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-b"],
-            "paidByUserId": "user-a",
+            "participantIds": [UA, UB],
+            "paidByUserId": UA,
         },
         expect=400,
     )
@@ -1568,8 +1659,8 @@ def run_checks():
             "title": "Outsider",
             "amountMinor": 1000,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-c"],
-            "paidByUserId": "user-a",
+            "participantIds": [UA, UC],
+            "paidByUserId": UA,
         },
         expect=403,
     )
@@ -1581,17 +1672,17 @@ def run_checks():
             "title": "Unbalanced payers",
             "amountMinor": 1000,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-b"],
-            "payments": [{"userId": "user-a", "amountMinor": 400}],
+            "participantIds": [UA, UB],
+            "payments": [{"userId": UA, "amountMinor": 400}],
         },
         expect=400,
     )
     call("POST", "/settlements", {"paidToUserId": "nobody", "amountMinor": 100, "method": "UPI"}, expect=400)
-    call("POST", "/settlements", {"paidToUserId": "user-a", "amountMinor": 100, "method": "UPI"}, expect=400)
+    call("POST", "/settlements", {"paidToUserId": UA, "amountMinor": 100, "method": "UPI"}, expect=400)
 
     # ---- percent + shares splits in a second group ----
     g2 = call("POST", "/groups", {"name": "Splits"})["id"]
-    call("POST", f"/groups/{g2}/members", {"userId": "user-b"})
+    call("POST", f"/groups/{g2}/members", {"userId": UB})
     call(
         "POST",
         "/expenses",
@@ -1600,8 +1691,8 @@ def run_checks():
             "title": "Percent",
             "amountMinor": 4000,
             "splitType": "PERCENT",
-            "participants": {"user-a": 25, "user-b": 75},
-            "paidByUserId": "user-a",
+            "participants": {UA: 25, UB: 75},
+            "paidByUserId": UA,
         },
     )
     call(
@@ -1612,13 +1703,13 @@ def run_checks():
             "title": "Shares",
             "amountMinor": 3000,
             "splitType": "SHARES",
-            "participants": {"user-a": 1, "user-b": 2},
-            "paidByUserId": "user-a",
+            "participants": {UA: 1, UB: 2},
+            "paidByUserId": UA,
         },
     )
     detail2 = call("GET", f"/groups/{g2}/detail")
     nets = {b["userId"]: b["netMinor"] for b in detail2["balances"]}
-    check("percent + shares nets", nets == {"user-a": 5000, "user-b": -5000}, nets)
+    check("percent + shares nets", nets == {UA: 5000, UB: -5000}, nets)
     check("percent and shares both stored", len(detail2["expenses"]) == 2, detail2["expenses"])
     exact_event = [e for e in call("GET", "/activity") if e.get("title") == "Cab ride"][0]
     check("activity shows edited exact total", exact_event["amountMinor"] == 20000, exact_event)
@@ -1634,12 +1725,12 @@ def run_checks():
     d1(
         "INSERT INTO expenses (id, group_id, paid_by_user_id, title, amount_minor, "
         "split_type, currency, fx_rate_to_group, created_at, parent_id, created_by) "
-        f"VALUES ('{legacy_id}', NULL, 'user-a', 'Legacy coffee', 1200, 'EQUAL', "
-        f"'INR', 1.0, {legacy_now}, NULL, 'user-a');"
+        f"VALUES ('{legacy_id}', NULL, '{UA}', 'Legacy coffee', 1200, 'EQUAL', "
+        f"'INR', 1.0, {legacy_now}, NULL, '{UA}');"
     )
     d1(
         "INSERT INTO expense_shares (expense_id, user_id, share_amount_minor) "
-        f"VALUES ('{legacy_id}', 'user-a', 1200);"
+        f"VALUES ('{legacy_id}', '{UA}', 1200);"
     )
     call("PATCH", f"/expenses/{legacy_id}", {"title": "Legacy coffee fixed"})
     call("DELETE", f"/expenses/{legacy_id}")
@@ -1647,17 +1738,17 @@ def run_checks():
 
     # ---- placeholder members can be added and claimed on join ----
     g3 = call("POST", "/groups", {"name": "Placeholder test"})["id"]
-    call("POST", f"/groups/{g3}/members", {"userId": "user-b"})
+    call("POST", f"/groups/{g3}/members", {"userId": UB})
     dummy = call("POST", f"/groups/{g3}/dummies", {"name": "Cara placeholder"})
     check("dummy member created", dummy.get("isDummy") is True, dummy)
     detail3 = call("GET", f"/groups/{g3}/detail")
     dummy_row = [m for m in detail3["members"] if m["id"] == dummy["id"]]
     check("dummy appears as a group member", len(dummy_row) == 1 and dummy_row[0].get("isDummy") is True, detail3["members"])
     # ---- settle request emails (UPI intent) ----
-    call("POST", "/settlements/request", {"toUserId": "user-b", "amountMinor": 5000}, expect=400)
+    call("POST", "/settlements/request", {"toUserId": UB, "amountMinor": 5000}, expect=400)
     check("settle request requires requester UPI", True)
     call("PATCH", "/me", {"upiId": "alice@okhdfcbank"})
-    settle_req = call("POST", "/settlements/request", {"toUserId": "user-b", "amountMinor": 5000})
+    settle_req = call("POST", "/settlements/request", {"toUserId": UB, "amountMinor": 5000})
     check("settle request email queued", settle_req.get("status") in ("sent", "logged"), settle_req)
     call("POST", "/settlements/request", {"toUserId": dummy["id"], "amountMinor": 5000}, expect=409)
     check("placeholder cannot receive a settle request", True)
@@ -1667,8 +1758,8 @@ def run_checks():
         "title": "Placeholder dinner",
         "amountMinor": 9000,
         "splitType": "EQUAL",
-        "participantIds": ["user-a", "user-b", dummy["id"]],
-        "paidByUserId": "user-a",
+        "participantIds": [UA, UB, dummy["id"]],
+        "paidByUserId": UA,
     })
     call("POST", f"/groups/{g3}/join", {}, tok=C)
     claim = call("POST", f"/groups/{g3}/claim-dummy", {"dummyUserId": dummy["id"]}, tok=C)
@@ -1676,10 +1767,10 @@ def run_checks():
     detail3 = call("GET", f"/groups/{g3}/detail", tok=C)
     member_ids = [m["id"] for m in detail3["members"]]
     check("claimed placeholder removed", dummy["id"] not in member_ids, member_ids)
-    check("claiming user is now a member", "user-c" in member_ids, member_ids)
+    check("claiming user is now a member", UC in member_ids, member_ids)
     nets3 = {b["userId"]: b["netMinor"] for b in detail3["balances"]}
-    check("placeholder history moves to claimer", nets3.get("user-c") == -3000, nets3)
-    check("owner balance survives claim", nets3.get("user-a") == 6000, nets3)
+    check("placeholder history moves to claimer", nets3.get(UC) == -3000, nets3)
+    check("owner balance survives claim", nets3.get(UA) == 6000, nets3)
     call("POST", f"/groups/{g3}/claim-dummy", {"dummyUserId": dummy["id"]}, tok=C, expect=404)
     check("claimed placeholder cannot be claimed twice", True)
     call("DELETE", f"/groups/{g3}")
@@ -1689,7 +1780,7 @@ def run_checks():
     call(
         "POST",
         "/groups",
-        {"name": "Ghost group", "memberUserIds": ["user-b", "ghost-user"]},
+        {"name": "Ghost group", "memberUserIds": [UB, "ghost-user"]},
         expect=400,
     )
     groups_now = call("GET", "/groups")
@@ -1713,8 +1804,8 @@ def run_checks():
         "title": "Coffee",
         "amountMinor": 5000,
         "splitType": "EQUAL",
-        "participantIds": ["user-a"],
-        "paidByUserId": "user-a",
+        "participantIds": [UA],
+        "paidByUserId": UA,
     })
     check("personal expense accepted", personal.get("shareCount") == 1, personal)
     activity = call("GET", "/activity")
@@ -1745,7 +1836,7 @@ def run_checks():
 
     # ---- single-participant group expense = one-to-one debt ----
     g4 = call("POST", "/groups", {"name": "Debt test"})["id"]
-    call("POST", f"/groups/{g4}/members", {"userId": "user-b"})
+    call("POST", f"/groups/{g4}/members", {"userId": UB})
     debt = call(
         "POST",
         "/expenses",
@@ -1754,8 +1845,8 @@ def run_checks():
             "title": "Covered Bob's ticket",
             "amountMinor": 7500,
             "splitType": "EQUAL",
-            "participantIds": ["user-b"],
-            "paidByUserId": "user-a",
+            "participantIds": [UB],
+            "paidByUserId": UA,
         },
     )
     check("single-participant debt accepted", debt.get("shareCount") == 1, debt)
@@ -1763,7 +1854,7 @@ def run_checks():
     debt_nets = {b["userId"]: b["netMinor"] for b in debt_detail["balances"]}
     check(
         "debt nets to the full amount",
-        debt_nets == {"user-a": 7500, "user-b": -7500},
+        debt_nets == {UA: 7500, UB: -7500},
         debt_nets,
     )
     # editing a single-participant debt must also be allowed
@@ -1772,7 +1863,7 @@ def run_checks():
     debt_nets = {b["userId"]: b["netMinor"] for b in debt_detail["balances"]}
     check(
         "edited debt nets to the new amount",
-        debt_nets == {"user-a": 8000, "user-b": -8000},
+        debt_nets == {UA: 8000, UB: -8000},
         debt_nets,
     )
     call("DELETE", f"/groups/{g4}")
@@ -1856,10 +1947,10 @@ def run_checks():
         "title": "Activity pair",
         "amountMinor": 4000,
         "splitType": "EQUAL",
-        "participantIds": ["user-a", "user-b"],
+        "participantIds": [UA, UB],
         "payments": [
-            {"userId": "user-a", "amountMinor": 2500},
-            {"userId": "user-b", "amountMinor": 1500},
+            {"userId": UA, "amountMinor": 2500},
+            {"userId": UB, "amountMinor": 1500},
         ],
     })
     recent = call("GET", "/activity?limit=1")
@@ -1875,15 +1966,15 @@ def run_checks():
 
     # ---- large group: IN(...) lookups must be chunked under D1's param cap ----
     large = call("POST", "/groups", {"name": "Large"})["id"]
-    call("POST", f"/groups/{large}/members", {"userId": "user-b"})
+    call("POST", f"/groups/{large}/members", {"userId": UB})
     for i in range(120):
         call("POST", "/expenses", {
             "groupId": large,
             "title": f"Large expense {i}",
             "amountMinor": 100,
             "splitType": "EQUAL",
-            "participantIds": ["user-a", "user-b"],
-            "paidByUserId": "user-a",
+            "participantIds": [UA, UB],
+            "paidByUserId": UA,
         })
     large_detail = call("GET", f"/groups/{large}/detail")
     check("large group detail returns every expense", len(large_detail["expenses"]) == 120, len(large_detail["expenses"]))
@@ -1928,7 +2019,7 @@ def main():
             print("starting wrangler dev …")
             proc = start_server()
 
-        seed_users()
+        init_auth_users()
         print("running checks\n")
         run_checks()
         print("\nALL BACKEND CHECKS PASSED")

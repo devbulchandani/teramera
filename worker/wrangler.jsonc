@@ -3,6 +3,9 @@
   "name": "teramera-api",
   "main": "src/index.ts",
   "compatibility_date": "2025-08-01",
+  // better-auth needs Node's crypto/AsyncLocalStorage; this date predates the
+  // 2026-08-04 default that would turn nodejs_compat on automatically.
+  "compatibility_flags": ["nodejs_compat"],
   "d1_databases": [
     {
       "binding": "DB",
@@ -14,13 +17,15 @@
     "directory": "./public"
   },
   "vars": {
-    "APP_VERSION_CODE": "40",
-    "APP_VERSION_NAME": "0.6.20",
+    "APP_VERSION_CODE": "41",
+    "APP_VERSION_NAME": "0.6.21",
     // The version the PhonePe Appstore lists today (what /app/version advertises and
     // the app's update prompt compares against). Bump these to the new build only
     // AFTER PhonePe approves it in the store; APP_VERSION_* above stays the repo build.
     "STORE_VERSION_CODE": "39",
     "STORE_VERSION_NAME": "0.6.19",
+    "BETTER_AUTH_URL": "https://teramera-api.devbulchandani876.workers.dev",
+    "GOOGLE_WEB_CLIENT_ID": "985437920499-fave1ual6ldr9a84uouc2khkedqqa80m.apps.googleusercontent.com",
     "FCM_PROJECT_ID": "teramera-dfbd2"
   }
 }
