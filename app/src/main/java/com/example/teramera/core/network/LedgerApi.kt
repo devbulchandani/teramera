@@ -269,7 +269,6 @@ interface LedgerApi {
 data class AppVersionDto(
     val versionCode: Int,
     val versionName: String,
+    /** Direct signed-APK download served by the Worker's `/teramera.apk`. */
     val apkUrl: String = "",
-    /** PhonePe Appstore listing — the only place the app is distributed from. */
-    val storeUrl: String? = null,
 )

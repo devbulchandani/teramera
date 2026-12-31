@@ -123,6 +123,16 @@ def apply_schema():
         raise RuntimeError(f"schema.sql failed:\n{result.stdout}\n{result.stderr}")
 
 
+def ensure_apk_fixture():
+    """The Worker needs an asset at /teramera.apk; CI has no built APK, so use a tiny PK fixture."""
+    path = WORKER / "public" / "teramera.apk"
+    if path.exists():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"PK\x03\x04teramera-smoke-fixture\n")
+    return True
+
+
 def start_server():
     log_path = Path(tempfile.gettempdir()) / "teramera-smoke-wrangler.log"
     log = open(log_path, "w")
@@ -273,6 +283,16 @@ def raw_get(path):
             return r.status, r.headers
     except urllib.error.HTTPError as e:
         return e.code, e.headers
+
+
+def raw_get_bytes(path, limit=64):
+    """GET a path without following redirects -> (status, headers, body prefix)."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(BASE + path, timeout=15) as r:
+            return r.status, r.headers, r.read(limit)
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read(limit)
 
 
 def check(label, cond, detail=""):
@@ -1871,43 +1891,60 @@ def run_checks():
 
     run_debt_balance_checks()
 
-    # ---- app version link is scheme-correct locally ----
-    STORE = "https://www.phonepeappstore.com/apps/finance/teramera/com.example.teramera/?page=details&id=com.example.teramera"
+    # ---- direct APK distribution through the Worker ----
+    APK_URL = f"{BASE}/teramera.apk"
     version = call("GET", "/app/version")
     check("version endpoint reachable without auth", version["versionCode"] >= 1, version)
-    check("version endpoint points at the PhonePe Appstore", version.get("storeUrl") == STORE, version)
+    check(
+        "version endpoint returns the direct Worker APK URL",
+        version.get("apkUrl") == APK_URL and version.get("storeUrl") == APK_URL,
+        version,
+    )
     _, ver_headers = raw_get("/app/version")
     check(
         "version endpoint is not cacheable",
         (ver_headers.get("cache-control") or "") == "no-store",
         ver_headers.get("cache-control"),
     )
-    check("legacy apkUrl also points at the store", version.get("apkUrl") == STORE, version)
 
-    # ---- the old direct-download URL now redirects to the store ----
-    status, headers = raw_get("/teramera.apk")
+    # ---- APK is served directly, anonymously, with no-store + Android MIME ----
+    status, apk_headers, apk_body = raw_get_bytes("/teramera.apk")
     check(
-        "legacy apk url redirects to the PhonePe Appstore",
-        status in (301, 302, 307, 308) and (headers.get("location") or "") == STORE,
-        (status, headers.get("location")),
+        "direct APK download is public and returns an APK/zip body",
+        status == 200 and apk_body.startswith(b"PK"),
+        (status, apk_body[:16]),
+    )
+    check(
+        "APK response uses the Android package MIME type",
+        (apk_headers.get("content-type") or "") == "application/vnd.android.package-archive",
+        apk_headers.get("content-type"),
+    )
+    check(
+        "APK response is an attachment named teramera.apk",
+        'filename="teramera.apk"' in (apk_headers.get("content-disposition") or ""),
+        apk_headers.get("content-disposition"),
+    )
+    check(
+        "APK response is not cacheable",
+        (apk_headers.get("cache-control") or "") == "no-store",
+        apk_headers.get("cache-control"),
     )
 
     # ---- public landing page ----
     status, landing = page("/")
     check("root serves the download page", status == 200 and "<title>teramera" in landing, landing[:120])
     check(
-        "landing page no longer offers a direct APK download",
-        "/teramera.apk" not in landing and "Download APK" not in landing,
+        "landing page offers the direct APK download",
+        f'href="{APK_URL}"' in landing
+        and "Download teramera APK" in landing
+        and "/teramera.apk" in landing,
     )
     check("landing page shows the shipped version", version["versionName"] in landing)
     check("landing page links the privacy policy", 'href="/privacy"' in landing)
     check("landing page no longer claims offline writing", "Works offline" not in landing)
     check(
-        "landing page shows the PhonePe Appstore button and QR",
-        "phonepeappstore.com/apps/finance/teramera/com.example.teramera" in landing
-        and "Get teramera on the PhonePe Appstore" in landing
-        and 'class="qr-box"' in landing
-        and 'aria-label="QR code to open teramera in the PhonePe Appstore"' in landing,
+        "landing page no longer sends users to the PhonePe Appstore",
+        "phonepeappstore.com" not in landing and "PhonePe Appstore" not in landing,
     )
 
     # ---- privacy policy: public, anonymous, safe to publish ----
@@ -2005,6 +2042,7 @@ def main():
     args = parser.parse_args()
 
     proc = None
+    created_apk = ensure_apk_fixture()
     try:
         if args.reuse:
             if not reachable():
@@ -2025,6 +2063,8 @@ def main():
         print("\nALL BACKEND CHECKS PASSED")
     finally:
         stop_server(proc)
+        if created_apk:
+            (WORKER / "public" / "teramera.apk").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

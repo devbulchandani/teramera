@@ -153,15 +153,15 @@ fun AppRoot(
             title = { Text("Update teramera") },
             text = {
                 Text(
-                    "Version ${update.versionName} is available on the PhonePe Appstore. " +
-                        "Open the listing to update — the store handles the download and install.",
+                    "Version ${update.versionName} is available. Download the signed APK from " +
+                        "teramera's site and open it — Android will handle the install.",
                 )
             },
             confirmButton = {
                 androidx.compose.material3.TextButton(onClick = {
                     sessionViewModel.dismissUpdate()
-                    sessionViewModel.startUpdate(update.storeUrl)
-                }) { Text("Open PhonePe Appstore", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) }
+                    sessionViewModel.startUpdate(update.apkUrl)
+                }) { Text("Download update", fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) }
             },
             dismissButton = {
                 androidx.compose.material3.TextButton(onClick = { sessionViewModel.dismissUpdate() }) {
@@ -228,7 +228,7 @@ class SessionViewModel @Inject constructor(
         _availableUpdate.value = null
     }
 
-    fun startUpdate(storeUrl: String) = updateManager.openStoreListing(storeUrl)
+    fun startUpdate(apkUrl: String) = updateManager.openDownloadPage(apkUrl)
 
     fun joinGroup(groupId: String, onJoined: (String) -> Unit) {
         viewModelScope.launch {
