@@ -202,19 +202,12 @@ workflow builds and signs the APK, verifies the signature, copies it to
 `worker/public/teramera.apk`, uploads it as a workflow artifact, creates a GitHub
 release with `teramera.apk` + `teramera-release.apk` assets, and deploys the Worker.
 
-Note: the last step of `release.yml` (`Deploy Worker`) is expected to fail because the
-repo's `CLOUDFLARE_API_TOKEN` secret is rejected by Cloudflare (code 9109). Everything
-before it — build, sign, verify, worker asset copy, artifact, GitHub release with APK
-assets — has already run by then. To deploy the release manually on a machine logged
-in to Wrangler, pull the CI-built APK from the GitHub release and deploy it:
-
-```sh
-gh release download vX.Y.Z --pattern teramera.apk --output worker/public/teramera.apk --clobber
-cd worker && npx wrangler deploy
-```
-
-The Worker then serves that exact `worker/public/teramera.apk` and its `/app/version`
-matches the APK's version. The APK is gitignored and never committed.
+The final `Deploy Worker` step uses the repo secret `CLOUDFLARE_API_TOKEN` (a scoped
+Cloudflare user API token with **Workers Scripts: Edit** and **Account Settings: Read**)
+and `CLOUDFLARE_ACCOUNT_ID` to deploy the Worker and its `teramera.apk` asset
+automatically. No manual deploy is needed; rotate the token before its expiry
+(currently 31 December 2027) and update the secret. The APK is gitignored and never
+committed.
 
 Local build: `./gradlew :app:assembleRelease` →
 `app/build/outputs/apk/release/app-release.apk`.

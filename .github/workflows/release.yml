@@ -195,10 +195,9 @@ jobs:
             worker/public/teramera.apk#teramera.apk \
             app/build/outputs/apk/release/app-release.apk#teramera-release.apk
 
-      # Known issue: the repo's CLOUDFLARE_API_TOKEN secret is rejected by Cloudflare
-      # (code 9109), so this step may fail and the Worker is then deployed manually
-      # with `wrangler deploy`. The GitHub release and APK assets have already
-      # been created above.
+      # CLOUDFLARE_API_TOKEN is a scoped user API token with Workers Scripts:Edit
+      # and Account Settings:Read; this deploys the Worker and its APK asset
+      # automatically after the GitHub release is created.
       - name: Deploy Worker
         working-directory: worker
         env:
