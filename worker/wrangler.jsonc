@@ -14,16 +14,15 @@
     }
   ],
   "assets": {
-    "directory": "./public"
+    "directory": "./public",
+    "binding": "ASSETS",
+    // Serve the APK through the Worker so Content-Type, Content-Disposition
+    // and no-store can be set explicitly.
+    "run_worker_first": true
   },
   "vars": {
-    "APP_VERSION_CODE": "41",
-    "APP_VERSION_NAME": "0.6.21",
-    // The version the PhonePe Appstore lists today (what /app/version advertises and
-    // the app's update prompt compares against). Bump these to the new build only
-    // AFTER PhonePe approves it in the store; APP_VERSION_* above stays the repo build.
-    "STORE_VERSION_CODE": "39",
-    "STORE_VERSION_NAME": "0.6.19",
+    "APP_VERSION_CODE": "42",
+    "APP_VERSION_NAME": "0.6.22",
     "BETTER_AUTH_URL": "https://teramera-api.devbulchandani876.workers.dev",
     "GOOGLE_WEB_CLIENT_ID": "985437920499-fave1ual6ldr9a84uouc2khkedqqa80m.apps.googleusercontent.com",
     "FCM_PROJECT_ID": "teramera-dfbd2"

@@ -11,7 +11,7 @@
  */
 
 /** Shown at the top of the page; bump whenever the text changes materially. */
-export const PRIVACY_LAST_UPDATED = "28 December 2026";
+export const PRIVACY_LAST_UPDATED = "31 December 2026";
 
 const CONTACT_EMAIL = "devbulchandani876@gmail.com";
 
@@ -123,7 +123,7 @@ export function privacyPageHtml(origin: string): string {
   <li>No advertising identifier and no third-party advertising, analytics or crash-reporting SDKs.</li>
   <li>No bank account, card or UPI PIN details. teramera does not move money; it only records who owes whom and, at most, opens your own UPI app with the amount pre-filled.</li>
  </ul>
- <p class="muted">The app itself asks Android for two things: internet access and permission to show notifications. It never installs apps: when a new version is available it opens the PhonePe Appstore listing. Google's Firebase messaging library, which delivers notifications, adds its standard background-messaging permissions (network state, wake lock, and receiving Firebase messages). None of these can read your location, contacts, files, camera or microphone.</p>
+ <p class="muted">The app itself asks Android for two things: internet access and permission to show notifications. It never installs apps itself: when a new version is available it opens teramera's direct APK download in your browser, and Android's own installer handles the install. Google's Firebase messaging library, which delivers notifications, adds its standard background-messaging permissions (network state, wake lock, and receiving Firebase messages). None of these can read your location, contacts, files, camera or microphone.</p>
 
  <h2>4. How we use your information</h2>
  <ul>

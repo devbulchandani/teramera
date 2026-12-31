@@ -824,7 +824,7 @@ private fun VersionDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "Updates come from the PhonePe Appstore — when a new version is out, open the listing to update.",
+                    "Updates come directly from teramera's Worker site — download the APK and open it to install.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -845,7 +845,7 @@ private fun VersionDialog(
                         color = MaterialTheme.colorScheme.primary,
                     )
                     UpdateCheck.Status.Available -> Text(
-                        "Version ${available?.versionName} is available on the PhonePe Appstore.",
+                        "Version ${available?.versionName} is ready to download.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -856,7 +856,7 @@ private fun VersionDialog(
         confirmButton = {
             if (available != null) {
                 androidx.compose.material3.TextButton(onClick = { onInstall(available) }) {
-                    Text("Open PhonePe Appstore", fontWeight = FontWeight.Bold)
+                    Text("Download update", fontWeight = FontWeight.Bold)
                 }
             } else {
                 androidx.compose.material3.TextButton(

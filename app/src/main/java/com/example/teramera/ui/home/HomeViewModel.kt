@@ -91,10 +91,10 @@ class HomeViewModel @Inject constructor(
     }
 
     /**
-     * Opens the PhonePe Appstore listing. teramera no longer downloads or installs
-     * APKs — the store owns distribution and updates.
+     * Opens the Worker's direct APK download in the browser. teramera never
+     * downloads or installs the APK itself, so `REQUEST_INSTALL_PACKAGES` stays out.
      */
-    fun installUpdate(info: UpdateInfo) = updateManager.openStoreListing(info.storeUrl)
+    fun installUpdate(info: UpdateInfo) = updateManager.openDownloadPage(info.apkUrl)
 
     // ---- delete account (store requirement: an in-app path to erase your data) ----
 

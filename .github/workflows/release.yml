@@ -151,56 +151,22 @@ jobs:
           APKSIGNER=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | tail -1)
           "$APKSIGNER" verify --print-certs "$APK" || { echo "::error::release APK is not signed"; exit 1; }
 
-      # teramera ships through the PhonePe Appstore only. The Worker no longer
-      # serves an APK; the signed build is kept as an Actions artifact so it can
-      # be uploaded to the store console.
+      # The Worker serves this file at /teramera.apk; /app/version switches to
+      # the same APP_VERSION_* at deploy time. Keep the APK out of git (ignored),
+      # but stage it for the Worker asset upload and the GitHub release below.
+      - name: Ship APK into worker assets
+        run: |
+          set -e
+          mkdir -p worker/public
+          cp app/build/outputs/apk/release/app-release.apk worker/public/teramera.apk
+          ls -la worker/public/teramera.apk
+
       - name: Upload signed APK as a workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: teramera-release-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
-
-      # PhonePe Appstore Update API (Tools & Resources -> Enable API in the developer
-      # console). POST /apk/upgrade/{package}, multipart `file` + `releaseNotes`,
-      # `Authorization: O-Bearer <key>`. Only works for an app already published on
-      # the store, and only one version can be under review at a time.
-      - name: Upload to PhonePe Appstore
-        env:
-          INDUS_API_KEY: ${{ secrets.INDUS_API_KEY }}
-          TAG: ${{ steps.tag.outputs.name }}
-        run: |
-          set -euo pipefail
-          if [ -z "${INDUS_API_KEY:-}" ]; then
-            echo "::error::INDUS_API_KEY secret is missing. Add it under Settings -> Secrets and variables -> Actions."
-            exit 1
-          fi
-          APK=app/build/outputs/apk/release/app-release.apk
-          URL="https://developer-api.phonepeappstore.com/devtools/apk/upgrade/com.example.teramera"
-          NOTES="teramera ${TAG} - signed release build. Updates are delivered through the PhonePe Appstore."
-          # Must match PhonePe's own script (PhonePe/Indus-Flows): top-level
-          # Content-Type: multipart/form-data with an UNTYPED file part. Adding
-          # `;type=application/vnd.android.package-archive` to the file part made the
-          # API answer HTTP 500 {"message":"Not able to upload package... -E510"}
-          # (diagnosed 2026-12-22); the plain form returned 200 "apk uploaded successfully".
-          HTTP_CODE=$(curl --silent --show-error --max-time 300 \
-            --output /tmp/indus-upload-response.txt \
-            --write-out "%{http_code}" \
-            --request POST "$URL" \
-            --header "Authorization: O-Bearer ${INDUS_API_KEY}" \
-            --header "Content-Type: multipart/form-data" \
-            --form "file=@${APK}" \
-            --form "releaseNotes=${NOTES}")
-          echo "PhonePe Appstore upload -> HTTP ${HTTP_CODE}"
-          head -c 2000 /tmp/indus-upload-response.txt || true
-          echo
-          case "${HTTP_CODE}" in
-            2??) echo "Uploaded ${TAG} to the PhonePe Appstore for review." ;;
-            *)
-              echo "::error::PhonePe Appstore rejected the upload (HTTP ${HTTP_CODE}). If another version is already under review, cancel it in the Developer Console (Apps -> versions) and re-run."
-              exit 1
-              ;;
-          esac
 
       - name: Create GitHub release
         env:
@@ -213,23 +179,26 @@ jobs:
             exit 0
           fi
           NOTES=$(cat <<EOF
-          v${TAG} — signed release build, uploaded to the PhonePe Appstore.
+          v${TAG} — signed release build for direct download.
 
-          Built on ubuntu-latest and signed with the teramera release key. The signed APK is a
-          workflow artifact on this run and is submitted to the PhonePe Appstore Update API —
-          it is not attached here, because teramera is distributed through the store only.
-          After PhonePe approves it, bump STORE_VERSION_CODE/STORE_VERSION_NAME in
-          worker/wrangler.jsonc and redeploy the Worker so installed apps are offered it.
+          Built on ubuntu-latest and signed with the teramera release key. The signed APK is
+          attached here and served by the Worker at
+          https://teramera-api.devbulchandani876.workers.dev/teramera.apk. Existing apps
+          detect it via /app/version and open the direct download; Android's installer handles
+          the update.
           EOF
           )
           gh release create "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${TAG}" \
-            --notes "${NOTES}"
+            --notes "${NOTES}" \
+            worker/public/teramera.apk#teramera.apk \
+            app/build/outputs/apk/release/app-release.apk#teramera-release.apk
 
       # Known issue: the repo's CLOUDFLARE_API_TOKEN secret is rejected by Cloudflare
-      # (code 9109), so this step is expected to fail and the Worker is deployed
-      # manually with `wrangler deploy`. Everything before this step has already run.
+      # (code 9109), so this step may fail and the Worker is then deployed manually
+      # with `wrangler deploy`. The GitHub release and APK assets have already
+      # been created above.
       - name: Deploy Worker
         working-directory: worker
         env:
@@ -241,4 +210,5 @@ jobs:
             echo "::error::CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required to publish a release."
             exit 1
           fi
+          npm ci
           npx --yes wrangler deploy
