@@ -24,6 +24,15 @@ jobs:
           ref: ${{ inputs.tag }}
           fetch-depth: 0
 
+      # Build tooling lives on main so the workflows can release older tags
+      # that predate the dual-workflow split; the app source still comes from
+      # the requested tag.
+      - name: Load shared release script from main
+        run: |
+          set -e
+          git fetch origin main
+          git show FETCH_HEAD:.github/scripts/build-release.sh > "$RUNNER_TEMP/build-release.sh"
+
       - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
@@ -62,7 +71,7 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           GOOGLE_WEB_CLIENT_ID: ${{ vars.GOOGLE_WEB_CLIENT_ID || '' }}
-        run: bash .github/scripts/build-release.sh
+        run: bash "$RUNNER_TEMP/build-release.sh"
 
       - name: Upload signed APK as a workflow artifact
         uses: actions/upload-artifact@v4
