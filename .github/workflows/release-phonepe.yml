@@ -1,0 +1,139 @@
+name: Release PhonePe (store review)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to submit to PhonePe (e.g. v0.6.23)'
+        required: true
+        type: string
+
+run-name: Release ${{ inputs.tag }} via PhonePe
+
+permissions:
+  contents: write
+
+jobs:
+  release-phonepe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out requested tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK (compileSdk 37)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'app/build.gradle.kts', 'worker/wrangler.jsonc') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Stub local.properties
+        run: |
+          mkdir -p ~/.android
+          cat > local.properties <<EOF
+          sdk.dir=$ANDROID_SDK_ROOT
+          google.webClientId=${{ vars.GOOGLE_WEB_CLIENT_ID || '' }}
+          EOF
+          echo "local.properties written"
+
+      - name: Build and verify signed APK
+        env:
+          TAG: ${{ inputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GOOGLE_WEB_CLIENT_ID: ${{ vars.GOOGLE_WEB_CLIENT_ID || '' }}
+        run: bash .github/scripts/build-release.sh
+
+      - name: Upload signed APK as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: teramera-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      # PhonePe Appstore Update API (Tools & Resources -> Enable API in the developer
+      # console). POST /apk/upgrade/{package}, multipart `file` + `releaseNotes`,
+      # `Authorization: O-Bearer <key>`. Only works for an app already published on
+      # the store, and only one version can be under review at a time.
+      # This workflow intentionally does NOT deploy the Worker or touch /app/version.
+      - name: Upload to PhonePe Appstore
+        env:
+          INDUS_API_KEY: ${{ secrets.INDUS_API_KEY }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${INDUS_API_KEY:-}" ]; then
+            echo "::error::INDUS_API_KEY secret is missing. Add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          APK=app/build/outputs/apk/release/app-release.apk
+          URL="https://developer-api.phonepeappstore.com/devtools/apk/upgrade/com.example.teramera"
+          NOTES="teramera ${TAG} - signed release build. Updates are delivered through the PhonePe Appstore."
+          # Must match PhonePe's own script (PhonePe/Indus-Flows): top-level
+          # Content-Type: multipart/form-data with an UNTYPED file part. Adding
+          # `;type=application/vnd.android.package-archive` to the file part made the
+          # API answer HTTP 500 {"message":"Not able to upload package... -E510"}
+          # (diagnosed 2026-12-22); the plain form returned 200 "apk uploaded successfully".
+          HTTP_CODE=$(curl --silent --show-error --max-time 300 \
+            --output /tmp/indus-upload-response.txt \
+            --write-out "%{http_code}" \
+            --request POST "$URL" \
+            --header "Authorization: O-Bearer ${INDUS_API_KEY}" \
+            --header "Content-Type: multipart/form-data" \
+            --form "file=@${APK}" \
+            --form "releaseNotes=${NOTES}")
+          echo "PhonePe Appstore upload -> HTTP ${HTTP_CODE}"
+          head -c 2000 /tmp/indus-upload-response.txt || true
+          echo
+          case "${HTTP_CODE}" in
+            2??) echo "Uploaded ${TAG} to the PhonePe Appstore for review." ;;
+            *)
+              echo "::error::PhonePe Appstore rejected the upload (HTTP ${HTTP_CODE}). If another version is already under review, cancel it in the Developer Console (Apps -> versions) and re-run."
+              exit 1
+              ;;
+          esac
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -e
+          NOTES=$(cat <<EOF
+          v${TAG} — PhonePe Appstore release.
+
+          Built on ubuntu-latest and signed with the teramera release key. This run submitted the
+          APK to the PhonePe Appstore for review. It did NOT deploy the Worker: /app/version and
+          /teramera.apk continue to serve the previous direct build. If PhonePe approves this
+          version and you also want in-app direct updates, run Release Worker (immediate) for this
+          tag as well.
+          EOF
+          )
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${TAG}" \
+              --notes "${NOTES}"
+          fi
