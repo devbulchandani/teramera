@@ -94,7 +94,7 @@ jobs:
         run: |
           set -e
           NOTES=$(cat <<EOF
-          v${TAG} — immediate Worker release.
+          ${TAG} — immediate Worker release.
 
           Built on ubuntu-latest and signed with the teramera release key. Published directly by
           the Release Worker (immediate) workflow: the signed APK is served at
