@@ -181,10 +181,56 @@ then open `http://localhost:8289/opendesign/`.
 ## Releases
 
 Published builds are **signed release APKs**, not debug builds, so an update
-installs cleanly over the previous one. The Worker serves the latest APK at
-`/teramera.apk`; `/app/version` advertises the deployed `APP_VERSION_*`, and
-the update prompt opens that direct download in the browser. The PhonePe
-listing, if still present, is legacy and no longer part of the release path.
+installs cleanly over the previous one. Releases are manually dispatched from
+GitHub Actions through one of two workflows, so you choose the update channel
+for each version.
+
+### Choose a release channel
+
+- **Release Worker (immediate)** — `.github/workflows/release-worker.yml`.
+  Builds and signs the APK, attaches it to the GitHub release, copies it to
+  `worker/public/teramera.apk`, and deploys the Worker. `/app/version` and
+  `/teramera.apk` go live immediately, so installed apps offer the direct
+  update right away. Use this when the update is urgent.
+- **Release PhonePe (store review)** — `.github/workflows/release-phonepe.yml`.
+  Builds and signs the same APK and uploads it to the PhonePe Appstore Update
+  API for review. It updates the GitHub release notes but **does not deploy
+  the Worker**: `/app/version` and `/teramera.apk` keep serving the previous
+  direct build. Use this for regular store releases when waiting for PhonePe
+  review is acceptable. If PhonePe approves the version and you also want in-app
+  direct updates, run the Worker workflow for the same tag as well.
+
+### Publish a version
+
+1. Bump `versionCode`/`versionName` in `app/build.gradle.kts` and
+   `APP_VERSION_CODE`/`APP_VERSION_NAME` in `worker/wrangler.jsonc`, commit,
+   and push:
+
+   ```sh
+   git tag v0.X.Y
+   git push origin v0.X.Y
+   ```
+
+2. In GitHub Actions → **Release Worker (immediate)** or **Release PhonePe
+   (store review)** → **Run workflow**, enter the tag (e.g. `v0.6.23`).
+
+   Or from the CLI:
+
+   ```sh
+   # Immediate direct update through the Worker
+   gh workflow run release-worker.yml --ref main -f tag=v0.6.23
+
+   # Submit to PhonePe for review (does not touch the Worker)
+   gh workflow run release-phonepe.yml --ref main -f tag=v0.6.23
+   ```
+
+Both workflows check out the requested tag, run the shared
+`.github/scripts/build-release.sh`, verify the release signature, and upload
+the APK as a workflow artifact. Each checks that the next `versionCode` is
+greater than the previous version tag and that the Worker version vars match
+the APK. The PhonePe upload keeps the plain multipart `curl` shape required by
+PhonePe's API (`INDUS_API_KEY` secret) and warns if another version is already
+under review.
 
 Signing material lives outside git:
 
@@ -196,18 +242,12 @@ Signing material lives outside git:
 CI reads the same key from repo secrets: `ANDROID_KEYSTORE_BASE64` (base64 of the
 `.jks`), `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`.
 
-Bump `versionCode`/`versionName` in `app/build.gradle.kts` and `worker/wrangler.jsonc`,
-commit, then `git tag v0.X.Y && git push origin v0.X.Y`. The `.github/workflows/release.yml`
-workflow builds and signs the APK, verifies the signature, copies it to
-`worker/public/teramera.apk`, uploads it as a workflow artifact, creates a GitHub
-release with `teramera.apk` + `teramera-release.apk` assets, and deploys the Worker.
-
-The final `Deploy Worker` step uses the repo secret `CLOUDFLARE_API_TOKEN` (a scoped
-Cloudflare user API token with **Workers Scripts: Edit** and **Account Settings: Read**)
-and `CLOUDFLARE_ACCOUNT_ID` to deploy the Worker and its `teramera.apk` asset
-automatically. No manual deploy is needed; rotate the token before its expiry
-(currently 31 December 2027) and update the secret. The APK is gitignored and never
-committed.
+The Worker workflow's `Deploy Worker` step uses the repo secret
+`CLOUDFLARE_API_TOKEN` (a scoped Cloudflare user API token with **Workers
+Scripts: Edit** and **Account Settings: Read**) and `CLOUDFLARE_ACCOUNT_ID` to
+deploy the Worker and its `teramera.apk` asset automatically. No manual deploy
+is needed; rotate the token before its expiry (currently 31 December 2027) and
+update the secret. The APK is gitignored and never committed.
 
 Local build: `./gradlew :app:assembleRelease` →
 `app/build/outputs/apk/release/app-release.apk`.
