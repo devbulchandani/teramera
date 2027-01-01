@@ -129,7 +129,7 @@ jobs:
         run: |
           set -e
           NOTES=$(cat <<EOF
-          v${TAG} — PhonePe Appstore release.
+          ${TAG} — PhonePe Appstore release.
 
           Built on ubuntu-latest and signed with the teramera release key. This run submitted the
           APK to the PhonePe Appstore for review. It did NOT deploy the Worker: /app/version and
